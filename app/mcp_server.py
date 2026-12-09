@@ -7,7 +7,12 @@ from mcp.server.fastmcp import FastMCP
 from starlette.applications import Starlette
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from app.normalize.schema import LinkedInProfileRequest, ScrapeRequest, SearchRequest
+from app.normalize.schema import (
+    ContactEnrichRequest,
+    LinkedInProfileRequest,
+    ScrapeRequest,
+    SearchRequest,
+)
 from app.providers.errors import ProviderEndpointError
 from app.providers.scrapingdog_profile import LinkedInProfileValidationError
 from app.services.search import SearchService
@@ -34,7 +39,9 @@ def create_mcp() -> FastMCP:
             "Multi-provider internet search. Use search for free-text intents, "
             "or search_web/search_person/search_company for explicit capability routing. "
             "Use linkedin_profile when you already have a LinkedIn vanity id or URL and "
-            "need the full Scrapingdog Profile JSON (no SERP fallback)."
+            "need the full Scrapingdog Profile JSON (no SERP fallback). "
+            "Use contact_enrich to get decision-maker contacts and verified emails "
+            "for a company (by name and/or domain)."
         ),
         streamable_http_path="/",
         stateless_http=True,
@@ -133,7 +140,13 @@ def create_mcp() -> FastMCP:
 
     @server.tool()
     async def scrape(url: str, formats: list[str] | None = None) -> dict[str, Any]:
-        """Scrape a single public URL into markdown/text."""
+        """Scrape a single public URL into markdown/text.
+
+        On failure returns ok=false plus failure={code, message, reasons[]} —
+        each reason has provider, outcome, code (http_403 / http_402 / cooldown_…),
+        and the upstream message. Check failure before treating empty
+        scrape_results as a soft miss.
+        """
         resp = await _svc().scrape(
             ScrapeRequest(url=url, formats=formats or ["markdown"]),  # type: ignore[arg-type]
             api_key_hint="mcp",
@@ -167,6 +180,29 @@ def create_mcp() -> FastMCP:
             return {"error": "validation_error", "message": str(exc), "status": 400}
         except ProviderEndpointError as exc:
             return {"error": "provider_error", "message": str(exc)}
+
+    @server.tool()
+    async def contact_enrich(
+        name: str | None = None,
+        domain: str | None = None,
+        target_role: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Find decision-maker contacts (+ verified email) for a company.
+
+        Provide at least one of name or domain. target_role narrows the people
+        (e.g. "Head of Marketing"). Returns contacts[] with full_name, role,
+        linkedin_url, email, email_status (valid|catch_all|invalid|unknown),
+        confidence and source_url. Key-gated chain (Apollo → Hunter →
+        Dropcontact); on failure returns ok=false + failure{code,message}.
+        """
+        resp = await _svc().contact_enrich(
+            ContactEnrichRequest(
+                name=name, domain=domain, target_role=target_role, limit=limit
+            ),
+            api_key_hint="mcp",
+        )
+        return resp.model_dump(mode="json")
 
     @server.tool()
     async def list_capabilities() -> dict[str, Any]:

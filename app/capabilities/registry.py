@@ -43,6 +43,7 @@ class CapabilityRegistry:
             "company_search",
             "scrape",
             "search_and_scrape",
+            "contact_enrich",
         ):
             if name == "search_and_scrape":
                 # Composite capability: web_search then scrape (see SearchService).

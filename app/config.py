@@ -57,6 +57,16 @@ class Settings(BaseSettings):
     scrapingdog_linkedin_premium: bool = True
     crawl4ai_url: str = ""
 
+    # Contact enrichment providers (contact_enrich capability).
+    apollo_api_key: str = ""
+    hunter_api_key: str = ""
+    dropcontact_api_key: str = ""
+    # Optional per-record USD estimates surfaced in usage.cost_usd. These APIs
+    # bill in credits, not USD, so leave 0.0 unless you want an estimate.
+    apollo_cost_per_contact_usd: float = 0.0
+    hunter_cost_per_request_usd: float = 0.0
+    dropcontact_cost_per_request_usd: float = 0.0
+
     http_timeout_seconds: float = 30.0
     scrape_max_bytes: int = 2_000_000
 
