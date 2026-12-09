@@ -1,37 +1,114 @@
 from __future__ import annotations
 
+import logging
+from typing import Any
+
 from app.config import Settings, get_settings
 from app.normalize.schema import ScrapeResult, SearchResultItem
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
+from app.providers.cooldown import (
+    ProviderCooldownout,
+    cooldown_reason_from_error,
+    get_provider_cooldown,
+)
+from app.providers.errors import ProviderEndpointError
+from app.providers.firecrawl_keys import (
+    FirecrawlKeyPool,
+    firecrawl_key_cooldown_name,
+    firecrawl_key_id,
+)
 from app.providers.http_util import get_http_client
 
+logger = logging.getLogger(__name__)
 
-class FirecrawlSearchProvider(BaseProvider):
+
+class _FirecrawlBase(BaseProvider):
+    """Shared Firecrawl HTTP with ordered multi-key failover."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        cooldown: ProviderCooldownout | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.cooldown = cooldown or get_provider_cooldown()
+        self.pool = FirecrawlKeyPool(self.settings, self.cooldown)
+
+    def available(self) -> bool:
+        return bool(self.pool.keys())
+
+    async def _post_json(self, path: str, payload: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        keys = self.pool.keys()
+        if not keys:
+            raise ProviderEndpointError(
+                "firecrawl unavailable: no API keys configured",
+                endpoint=path,
+            )
+
+        base = self.settings.firecrawl_base_url.rstrip("/")
+        url = f"{base}{path}"
+        last_cooldown_exc: BaseException | None = None
+        tried = 0
+
+        async with get_http_client() as client:
+            for key in keys:
+                kid = firecrawl_key_id(key)
+                if await self.cooldown.is_active(firecrawl_key_cooldown_name(key)):
+                    logger.info("Firecrawl skip cooling key_id=%s path=%s", kid, path)
+                    continue
+
+                tried += 1
+                try:
+                    resp = await client.post(
+                        url,
+                        headers={
+                            "Authorization": f"Bearer {key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        data = {"data": data}
+                    data = {**data, "firecrawl_key_id": kid}
+                    return data, kid
+                except Exception as exc:  # noqa: BLE001
+                    reason = cooldown_reason_from_error(exc)
+                    if reason:
+                        await self.pool.mark_cooldown(key, reason)
+                        last_cooldown_exc = exc
+                        logger.warning(
+                            "Firecrawl key cooldown-class failure key_id=%s path=%s: %s",
+                            kid,
+                            path,
+                            exc,
+                        )
+                        continue
+                    raise
+
+        if last_cooldown_exc is not None:
+            raise last_cooldown_exc
+        if tried == 0:
+            raise ProviderEndpointError(
+                "firecrawl unavailable: all API keys cooling down",
+                endpoint=path,
+            )
+        raise ProviderEndpointError(
+            "firecrawl unavailable: no usable API keys",
+            endpoint=path,
+        )
+
+
+class FirecrawlSearchProvider(_FirecrawlBase):
     name = "firecrawl_search"
     capability = "web_search"
     priority = 60
     cost = 40
 
-    def __init__(self, settings: Settings | None = None) -> None:
-        self.settings = settings or get_settings()
-
-    def available(self) -> bool:
-        return bool(self.settings.firecrawl_api_key.strip())
-
     async def run(self, request: ProviderRequest) -> ProviderResponse:
-        base = self.settings.firecrawl_base_url.rstrip("/")
         payload = {"query": request.query, "limit": request.limit}
-        async with get_http_client() as client:
-            resp = await client.post(
-                f"{base}/v1/search",
-                headers={
-                    "Authorization": f"Bearer {self.settings.firecrawl_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        data, _kid = await self._post_json("/v1/search", payload)
         items = data.get("data") or data.get("web") or []
         if isinstance(items, dict):
             items = items.get("results") or []
@@ -45,39 +122,24 @@ class FirecrawlSearchProvider(BaseProvider):
             for item in items[: request.limit]
             if isinstance(item, dict)
         ]
-        return ProviderResponse(results=results, raw=data if isinstance(data, dict) else {})
+        return ProviderResponse(results=results, raw=data)
 
 
-class FirecrawlScrapeProvider(BaseProvider):
+class FirecrawlScrapeProvider(_FirecrawlBase):
     name = "firecrawl_scrape"
     capability = "scrape"
     priority = 40
     cost = 40
 
-    def __init__(self, settings: Settings | None = None) -> None:
-        self.settings = settings or get_settings()
-
-    def available(self) -> bool:
-        return bool(self.settings.firecrawl_api_key.strip())
-
     async def run(self, request: ProviderRequest) -> ProviderResponse:
-        base = self.settings.firecrawl_base_url.rstrip("/")
         payload = {
             "url": request.url,
             "formats": request.formats or ["markdown"],
         }
-        async with get_http_client() as client:
-            resp = await client.post(
-                f"{base}/v1/scrape",
-                headers={
-                    "Authorization": f"Bearer {self.settings.firecrawl_api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        data, _kid = await self._post_json("/v1/scrape", payload)
         body = data.get("data") or data
+        if not isinstance(body, dict):
+            body = {}
         scrape = ScrapeResult(
             url=request.url,
             title=(body.get("metadata") or {}).get("title") or "",
@@ -86,7 +148,7 @@ class FirecrawlScrapeProvider(BaseProvider):
             text=body.get("content") or body.get("text"),
             source=self.name,
         )
-        return ProviderResponse(scrape_results=[scrape], raw=data if isinstance(data, dict) else {})
+        return ProviderResponse(scrape_results=[scrape], raw=data)
 
 
 class FirecrawlCompanyProvider(FirecrawlSearchProvider):

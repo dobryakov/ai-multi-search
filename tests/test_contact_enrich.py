@@ -195,6 +195,10 @@ def _service_no_keys() -> SearchService:
         hunter_api_key="",
         dropcontact_api_key="",
         openrouter_api_key="",
+        firecrawl_api_key="",
+        firecrawl_api_keys="",
+        firecrawl_contact_api_key="",
+        firecrawl_contact_enrich_enabled=False,
     )
     service = SearchService(settings=settings)
     service.cache.get_json = AsyncMock(return_value=None)
@@ -224,6 +228,10 @@ async def test_contact_enrich_chain_uses_first_with_contacts():
         hunter_api_key="h",
         apollo_cost_per_contact_usd=0.05,
         openrouter_api_key="",
+        firecrawl_api_key="",
+        firecrawl_api_keys="",
+        firecrawl_contact_api_key="",
+        firecrawl_contact_enrich_enabled=False,
     )
     service = SearchService(settings=settings)
     service.cache.get_json = AsyncMock(return_value=None)
@@ -279,7 +287,15 @@ async def test_contact_enrich_chain_uses_first_with_contacts():
 
 @pytest.mark.asyncio
 async def test_contact_enrich_falls_through_to_hunter_on_empty():
-    settings = Settings(apollo_api_key="a", hunter_api_key="h", openrouter_api_key="")
+    settings = Settings(
+        apollo_api_key="a",
+        hunter_api_key="h",
+        openrouter_api_key="",
+        firecrawl_api_key="",
+        firecrawl_api_keys="",
+        firecrawl_contact_api_key="",
+        firecrawl_contact_enrich_enabled=False,
+    )
     service = SearchService(settings=settings)
     service.cache.get_json = AsyncMock(return_value=None)
     service.cache.set_json = AsyncMock()
@@ -335,11 +351,23 @@ def test_anymailfinder_status_and_role_mapping():
 
 
 def test_firecrawl_provider_availability():
-    on = Settings(firecrawl_api_key="fc", firecrawl_contact_enrich_enabled=True)
+    on = Settings(
+        firecrawl_api_key="fc",
+        firecrawl_api_keys="",
+        firecrawl_contact_enrich_enabled=True,
+    )
     assert FirecrawlContactProvider(on).available() is True
-    off = Settings(firecrawl_api_key="fc", firecrawl_contact_enrich_enabled=False)
+    off = Settings(
+        firecrawl_api_key="fc",
+        firecrawl_api_keys="",
+        firecrawl_contact_enrich_enabled=False,
+    )
     assert FirecrawlContactProvider(off).available() is False
-    nokey = Settings(firecrawl_api_key="", firecrawl_contact_api_key="")
+    nokey = Settings(
+        firecrawl_api_key="",
+        firecrawl_api_keys="",
+        firecrawl_contact_api_key="",
+    )
     assert FirecrawlContactProvider(nokey).available() is False
 
 

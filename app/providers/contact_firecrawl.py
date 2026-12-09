@@ -12,7 +12,17 @@ from app.enrich.contact_normalize import (
 )
 from app.normalize.schema import Contact
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
+from app.providers.cooldown import (
+    ProviderCooldownout,
+    cooldown_reason_from_error,
+    get_provider_cooldown,
+)
 from app.providers.errors import ProviderEndpointError
+from app.providers.firecrawl_keys import (
+    FirecrawlKeyPool,
+    firecrawl_key_cooldown_name,
+    firecrawl_key_id,
+)
 from app.providers.http_util import get_http_client
 
 _PROVIDER = "anymailfinder"
@@ -26,8 +36,10 @@ class FirecrawlContactProvider(BaseProvider):
     execution endpoint (``POST {base}/v2/scrape`` with an ``alexandria`` body).
     Each call returns one verified decision maker for a role category; this
     provider issues up to a few calls (one per mapped category) to collect
-    distinct contacts. Primary provider — with the same chain it falls back to
-    Apollo/Hunter/Dropcontact on cooldown (402/429), terms (403) or no result.
+    distinct contacts. Uses the same Firecrawl key pool as search/scrape
+    (dedicated ``FIRECRAWL_CONTACT_API_KEY`` overrides to a single key).
+    Primary provider — falls back to Apollo/Hunter/Dropcontact on cooldown
+    (402/429), terms (403) or no result.
     """
 
     name = "firecrawl_contact"
@@ -37,14 +49,24 @@ class FirecrawlContactProvider(BaseProvider):
     # Cap calls so cost stays bounded (each hit can be ~100 Firecrawl credits).
     max_calls = 3
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        cooldown: ProviderCooldownout | None = None,
+    ) -> None:
         self.settings = settings or get_settings()
+        self.cooldown = cooldown or get_provider_cooldown()
+        self.pool = FirecrawlKeyPool(self.settings, self.cooldown)
+
+    def _keys(self) -> list[str]:
+        """Dedicated contact key wins; otherwise shared Firecrawl pool."""
+        dedicated = self.settings.firecrawl_contact_api_key.strip()
+        if dedicated:
+            return [dedicated]
+        return self.pool.keys()
 
     def available(self) -> bool:
-        return bool(
-            self.settings.firecrawl_contact_enrich_enabled
-            and self.settings.resolved_firecrawl_contact_key()
-        )
+        return bool(self.settings.firecrawl_contact_enrich_enabled and self._keys())
 
     def _url(self) -> str:
         base = (self.settings.firecrawl_base_url or "https://api.firecrawl.dev").rstrip(
@@ -61,16 +83,18 @@ class FirecrawlContactProvider(BaseProvider):
 
         categories = role_to_decision_categories(target_role)
         n_calls = min(len(categories), self.max_calls, limit)
-        key = self.settings.resolved_firecrawl_contact_key()
-        headers = {
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-        }
+        keys = self._keys()
+        if not keys:
+            raise ProviderEndpointError(
+                "firecrawl contact unavailable: no API keys configured",
+                endpoint=_CAPABILITY,
+            )
 
         endpoint_attempts: list[dict[str, Any]] = []
         contacts: list[Contact] = []
         seen: set[str] = set()
         credits_total = 0.0
+        used_key_id: str | None = None
 
         async with get_http_client() as client:
             for category in categories[:n_calls]:
@@ -81,11 +105,13 @@ class FirecrawlContactProvider(BaseProvider):
                     options["company_name"] = name
                 else:
                     break
-                record, credits, attempt = await self._execute(
-                    client, headers, options, category
+                record, credits, attempt, kid = await self._execute_with_keys(
+                    client, keys, options, category
                 )
                 endpoint_attempts.append(attempt)
                 credits_total += credits
+                if kid:
+                    used_key_id = kid
                 contact = self._to_contact(record, domain=domain, category=category)
                 if contact is None:
                     continue
@@ -110,7 +136,54 @@ class FirecrawlContactProvider(BaseProvider):
                 "endpoint": "alexandria:anymailfinder/people/decision-maker",
                 "endpoint_attempts": endpoint_attempts,
                 "credits_hint": {"firecrawl_credits": credits_total},
+                "firecrawl_key_id": used_key_id,
             },
+        )
+
+    async def _execute_with_keys(
+        self,
+        client: Any,
+        keys: list[str],
+        options: dict[str, Any],
+        category: str,
+    ) -> tuple[dict[str, Any] | None, float, dict[str, Any], str | None]:
+        last_cooldown_exc: BaseException | None = None
+        tried = 0
+        for key in keys:
+            kid = firecrawl_key_id(key)
+            if await self.cooldown.is_active(firecrawl_key_cooldown_name(key)):
+                continue
+            tried += 1
+            try:
+                record, credits, attempt = await self._execute(
+                    client,
+                    {
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json",
+                    },
+                    options,
+                    category,
+                )
+                attempt = {**attempt, "firecrawl_key_id": kid}
+                return record, credits, attempt, kid
+            except Exception as exc:  # noqa: BLE001
+                reason = cooldown_reason_from_error(exc)
+                if reason:
+                    await self.pool.mark_cooldown(key, reason)
+                    last_cooldown_exc = exc
+                    continue
+                raise
+
+        if last_cooldown_exc is not None:
+            raise last_cooldown_exc
+        if tried == 0:
+            raise ProviderEndpointError(
+                "firecrawl contact unavailable: all API keys cooling down",
+                endpoint=_CAPABILITY,
+            )
+        raise ProviderEndpointError(
+            "firecrawl contact unavailable: no usable API keys",
+            endpoint=_CAPABILITY,
         )
 
     async def _execute(

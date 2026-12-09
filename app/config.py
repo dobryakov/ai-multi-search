@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     serpapi_api_key: str = ""
     tavily_api_key: str = ""
     firecrawl_api_key: str = ""
+    # Optional comma-separated Firecrawl key pool (ordered failover).
+    # When set, replaces the single-key list; otherwise [firecrawl_api_key].
+    firecrawl_api_keys: str = ""
     firecrawl_base_url: str = "https://api.firecrawl.dev"
     scrapingdog_api_key: str = ""
     # LinkedIn Profile API (`/profile`): premium proxies. Default on — without
@@ -74,11 +77,27 @@ class Settings(BaseSettings):
     dropcontact_cost_per_request_usd: float = 0.0
     firecrawl_contact_cost_per_contact_usd: float = 0.0
 
+    def resolved_firecrawl_keys(self) -> list[str]:
+        """Ordered unique Firecrawl API keys (pool or single FIRECRAWL_API_KEY)."""
+        raw = self.firecrawl_api_keys.strip()
+        if raw:
+            out: list[str] = []
+            seen: set[str] = set()
+            for part in raw.split(","):
+                key = part.strip()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                out.append(key)
+            return out
+        single = self.firecrawl_api_key.strip()
+        return [single] if single else []
+
     def resolved_firecrawl_contact_key(self) -> str:
-        return (
-            self.firecrawl_contact_api_key.strip()
-            or self.firecrawl_api_key.strip()
-        )
+        if self.firecrawl_contact_api_key.strip():
+            return self.firecrawl_contact_api_key.strip()
+        keys = self.resolved_firecrawl_keys()
+        return keys[0] if keys else ""
 
     http_timeout_seconds: float = 30.0
     scrape_max_bytes: int = 2_000_000
