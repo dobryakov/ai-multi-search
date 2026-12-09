@@ -1,6 +1,6 @@
 [project]
 name = "ai-multi-search"
-version = "0.1.0"
+version = "0.1.1"
 description = "Capability-based multi-provider internet search microservice"
 readme = "README.md"
 license = "MIT"

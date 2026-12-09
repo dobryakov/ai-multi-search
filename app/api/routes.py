@@ -8,6 +8,8 @@ from app.auth.api_keys import require_api_key
 from app.cache.redis import get_cache
 from app.normalize.schema import (
     CapabilitiesResponse,
+    ContactEnrichRequest,
+    ContactEnrichResponse,
     LinkedInProfileRequest,
     LinkedInProfileResponse,
     ScrapeRequest,
@@ -90,6 +92,28 @@ async def scrape(
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limit exceeded")
     hint = api_key[:4] if api_key != "anonymous" else "anon"
     return await service.scrape(body, api_key_hint=hint)
+
+
+@router.post("/contact-enrich", response_model=ContactEnrichResponse)
+async def contact_enrich(
+    body: ContactEnrichRequest,
+    api_key: str = Depends(require_api_key),
+    service: SearchService = Depends(get_search_service),
+) -> ContactEnrichResponse:
+    """Find decision-maker contacts (+ verified email) for a company.
+
+    Provide at least one of name or domain. Dynamic provider chain
+    (Apollo → Hunter → Dropcontact), key-gated. Returns ok=false with a
+    failure summary when no provider is configured or no contact is found.
+    """
+    cache = get_cache()
+    allowed = await cache.check_rate_limit(api_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limit exceeded"
+        )
+    hint = api_key[:4] if api_key != "anonymous" else "anon"
+    return await service.contact_enrich(body, api_key_hint=hint)
 
 
 @router.post("/linkedin/profile", response_model=LinkedInProfileResponse)

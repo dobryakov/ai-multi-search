@@ -13,6 +13,10 @@ from app.providers.cooldown import (
     cooldown_reason_from_error,
     get_provider_cooldown,
 )
+from app.providers.contact_apollo import ApolloContactProvider
+from app.providers.contact_dropcontact import DropcontactContactProvider
+from app.providers.contact_firecrawl import FirecrawlContactProvider
+from app.providers.contact_hunter import HunterContactProvider
 from app.providers.person_scrapingdog import ScrapingdogCompanyProvider, ScrapingdogPeopleProvider
 from app.providers.person_slug import linkedin_people_query, linkedin_person_slug
 from app.providers.scrape_crawl4ai import Crawl4AIProvider
@@ -124,10 +128,22 @@ class ProviderManager:
             try:
                 response = await provider.run(request)
                 latency_ms = (time.perf_counter() - started) * 1000
+                empty_detail: str | None = None
                 if capability == "scrape":
-                    ok = bool(response.scrape_results)
+                    usable = [
+                        r
+                        for r in response.scrape_results
+                        if (r.markdown or r.text or r.html or "").strip()
+                    ]
+                    if response.scrape_results and not usable:
+                        empty_detail = "empty extract (no markdown/text/html)"
+                    ok = bool(usable)
+                    if ok:
+                        response.scrape_results = usable
                 else:
                     ok = bool(response.results)
+                    if not ok:
+                        empty_detail = "empty search results"
                 outcome = "ok" if ok else "empty"
                 await self.usage.record_provider(
                     provider=provider.name,
@@ -139,6 +155,8 @@ class ProviderManager:
                     "outcome": outcome,
                     "latency_ms": round(latency_ms, 1),
                 }
+                if empty_detail:
+                    attempt["error"] = empty_detail
                 if isinstance(response.raw, dict):
                     if response.raw.get("endpoint"):
                         attempt["endpoint"] = response.raw.get("endpoint")
@@ -149,10 +167,21 @@ class ProviderManager:
                     if capability != "scrape":
                         response.results = dedupe_results(response.results)[: request.limit]
                     return response, provider.name, chain, attempts
-                errors.append(f"{provider.name}: empty")
+                logger.info(
+                    "Provider %s returned empty for %s: %s",
+                    provider.name,
+                    capability,
+                    empty_detail or "no results",
+                )
+                errors.append(f"{provider.name}: {empty_detail or 'empty'}")
             except Exception as exc:  # noqa: BLE001
                 latency_ms = (time.perf_counter() - started) * 1000
-                logger.warning("Provider %s failed: %s", provider.name, exc)
+                logger.warning(
+                    "Provider %s failed capability=%s: %s",
+                    provider.name,
+                    capability,
+                    exc,
+                )
                 await self.usage.record_provider(
                     provider=provider.name,
                     outcome="error",
@@ -166,7 +195,7 @@ class ProviderManager:
                     "provider": provider.name,
                     "outcome": "error",
                     "latency_ms": round(latency_ms, 1),
-                    "error": str(exc)[:300],
+                    "error": str(exc)[:500],
                     "cooldown_remaining_seconds": cooldown_remaining or None,
                 }
                 endpoint = getattr(exc, "endpoint", None)
@@ -178,6 +207,15 @@ class ProviderManager:
                 attempts.append(err_attempt)
                 errors.append(f"{provider.name}: {exc}")
 
+        if not chain:
+            logger.warning("No providers available for capability=%s", capability)
+        else:
+            logger.warning(
+                "All providers exhausted for capability=%s chain=%s errors=%s",
+                capability,
+                ",".join(chain),
+                " | ".join(errors)[:800] if errors else "(none)",
+            )
         empty = ProviderResponse()
         empty.raw = {"errors": errors}
         return empty, None, chain, attempts
@@ -205,6 +243,12 @@ def build_default_providers(settings: Settings | None = None) -> list[BaseProvid
         TrafilaturaProvider(settings),
         Crawl4AIProvider(settings),
         FirecrawlScrapeProvider(settings),
+        # Contact enrichment (decision-maker + verified email). Key-gated.
+        # Firecrawl Alexandria is primary (priority 5); falls back to the rest.
+        FirecrawlContactProvider(settings),
+        ApolloContactProvider(settings),
+        HunterContactProvider(settings),
+        DropcontactContactProvider(settings),
     ]
 
 

@@ -16,13 +16,18 @@ from app.enrich.company_facets import (
     merge_primary_and_facet_hits,
 )
 from app.intent.router import IntentRouter
+from app.normalize.failure import format_failure_for_log, summarize_provider_attempts
 from app.normalize.schema import (
     CapabilitiesResponse,
     CapabilityName,
+    Contact,
+    ContactEnrichRequest,
+    ContactEnrichResponse,
     LinkedInProfileRequest,
     LinkedInProfileResponse,
     OpenRouterRequestUsage,
     ProviderAttemptUsage,
+    RequestFailure,
     RequestUsage,
     ScrapeRequest,
     ScrapeResult,
@@ -165,6 +170,47 @@ class SearchService:
             cost_usd=float(openrouter.cost_usd) if openrouter else 0.0,
         )
 
+    @staticmethod
+    def _apply_outcome(
+        response: SearchResponse,
+        *,
+        attempts: list[dict[str, Any]] | None,
+    ) -> RequestFailure | None:
+        """Set ``ok`` / ``failure`` from results + provider attempts."""
+        has_hits = bool(response.results)
+        has_pages = any(
+            (p.markdown or p.text or p.html or "").strip()
+            for p in response.scrape_results
+        )
+        ok = has_hits or has_pages
+        response.ok = ok
+        if ok:
+            response.failure = None
+            return None
+        failure = summarize_provider_attempts(
+            attempts, capability=response.capability
+        )
+        if failure is None and not (attempts or []):
+            failure = RequestFailure(
+                code="no_providers",
+                message=f"{response.capability} failed: no providers attempted",
+                reasons=[],
+            )
+        elif failure is None:
+            failure = RequestFailure(
+                code="empty_result",
+                message=f"{response.capability} failed: empty result with no provider errors",
+                reasons=[],
+            )
+        response.failure = failure
+        # Keep a compact copy in meta for older clients that only read meta.
+        response.meta = {
+            **(response.meta or {}),
+            "failure_code": failure.code,
+            "failure_message": failure.message,
+        }
+        return failure
+
     def _log_request(
         self,
         *,
@@ -178,11 +224,15 @@ class SearchService:
         error: str | None = None,
         openrouter_usage: dict[str, Any] | None = None,
         provider_attempts: list[dict[str, Any]] | None = None,
+        failure: RequestFailure | None = None,
     ) -> None:
         or_cost = (openrouter_usage or {}).get("cost_usd")
-        logger.info(
+        failure_bit = format_failure_for_log(failure)
+        line = (
             "search capability=%s status=%s provider=%s latency_ms=%.1f key=%s chain=%s "
-            "openrouter_cost=%s attempts=%s query=%r%s",
+            "openrouter_cost=%s attempts=%s query=%r%s%s"
+        )
+        args = (
             capability,
             status,
             provider_used,
@@ -193,7 +243,25 @@ class SearchService:
             len(provider_attempts or []),
             query[:200],
             f" error={error}" if error else "",
+            f" failure={failure_bit}" if failure_bit else "",
         )
+        if status in {"empty", "error"}:
+            logger.warning(line, *args)
+            if failure and failure.reasons:
+                for reason in failure.reasons:
+                    logger.warning(
+                        "search provider_failure capability=%s provider=%s outcome=%s "
+                        "code=%s cooldown_s=%s latency_ms=%.1f message=%r",
+                        capability,
+                        reason.provider,
+                        reason.outcome,
+                        reason.code,
+                        reason.cooldown_remaining_seconds,
+                        reason.latency_ms,
+                        (reason.message or "")[:300],
+                    )
+        else:
+            logger.info(line, *args)
 
     async def search(self, req: SearchRequest, *, api_key_hint: str = "") -> SearchResponse:
         started = time.perf_counter()
@@ -247,17 +315,22 @@ class SearchService:
                 cache_hit=True,
                 latency_ms=latency_ms,
             )
-            await self.usage.record_request(capability=capability, status="ok", cache_hit=True)
+            failure = self._apply_outcome(response, attempts=prior_attempts)
+            status = "ok" if response.ok else "empty"
+            await self.usage.record_request(
+                capability=capability, status=status, cache_hit=True
+            )
             self._log_request(
                 capability=capability,
                 query=req.query,
                 provider_used=response.provider_used,
                 fallback_chain=response.fallback_chain,
                 latency_ms=latency_ms,
-                status="ok",
+                status=status,
                 api_key_hint=api_key_hint,
                 openrouter_usage=combined_or or decision.openrouter_usage,
                 provider_attempts=prior_attempts,
+                failure=failure,
             )
             return response
 
@@ -363,7 +436,8 @@ class SearchService:
                 cache_hit=False,
                 latency_ms=latency_ms,
             )
-            status = "ok" if (response.results or response.scrape_results) else "empty"
+            failure = self._apply_outcome(response, attempts=provider_attempts)
+            status = "ok" if response.ok else "empty"
             await self.cache.set_json(cache_key, response.model_dump(mode="json"))
             await self.usage.record_request(capability=capability, status=status, cache_hit=False)
             self._log_request(
@@ -376,6 +450,7 @@ class SearchService:
                 api_key_hint=api_key_hint,
                 openrouter_usage=combined_or,
                 provider_attempts=provider_attempts,
+                failure=failure,
             )
             return response
         except Exception as exc:  # noqa: BLE001
@@ -598,6 +673,247 @@ class SearchService:
             )
             raise
 
+    async def contact_enrich(
+        self,
+        req: ContactEnrichRequest,
+        *,
+        api_key_hint: str = "",
+    ) -> ContactEnrichResponse:
+        """Find decision-maker contacts (+ verified email) for a company.
+
+        Dynamic provider chain (Apollo → Hunter → Dropcontact), each key-gated,
+        with provider cooldown on 401/402/429. First provider returning at least
+        one contact wins; empty/skip continues the chain.
+        """
+        started = time.perf_counter()
+        name = (req.name or "").strip() or None
+        domain = (req.domain or "").strip() or None
+        target_role = (req.target_role or "").strip() or None
+
+        cache_params = {
+            "name": name,
+            "domain": domain,
+            "target_role": target_role,
+            "limit": req.limit,
+            "contact_enrich_schema": 1,
+        }
+        cache_key = self.cache.make_key(
+            "contact_enrich", name or domain or "", cache_params
+        )
+        cached = await self.cache.get_json(cache_key)
+        if cached:
+            response = ContactEnrichResponse.model_validate(cached)
+            latency_ms = (time.perf_counter() - started) * 1000
+            prior_attempts = [
+                a.model_dump() if hasattr(a, "model_dump") else a
+                for a in (response.usage.providers if response.usage else [])
+            ]
+            response.meta = {**(response.meta or {}), "cache_hit": True}
+            response.usage = self._build_usage(
+                provider_used=response.provider_used,
+                attempts=prior_attempts,
+                openrouter_raw=None,
+                cache_hit=True,
+                latency_ms=latency_ms,
+            )
+            response.usage.cost_usd = 0.0  # cached: no new spend this call
+            status = "ok" if response.ok else "empty"
+            await self.usage.record_request(
+                capability="contact_enrich", status=status, cache_hit=True
+            )
+            self._log_request(
+                capability="contact_enrich",
+                query=f"{name or ''}|{domain or ''}",
+                provider_used=response.provider_used,
+                fallback_chain=response.fallback_chain,
+                latency_ms=latency_ms,
+                status=status,
+                api_key_hint=api_key_hint,
+                provider_attempts=prior_attempts,
+                failure=response.failure,
+            )
+            return response
+
+        provider_req = ProviderRequest(
+            query=name or "",
+            limit=req.limit,
+            extra={
+                "name": name,
+                "domain": domain,
+                "target_role": target_role,
+                "limit": req.limit,
+            },
+        )
+        providers = self.manager.registry.providers_for(
+            "contact_enrich", only_available=True
+        )
+        chain: list[str] = []
+        attempts: list[dict[str, Any]] = []
+        contacts: list[Contact] = []
+        provider_used: str | None = None
+        cost_usd_total = 0.0
+        resolved_domain = domain
+
+        try:
+            for provider in providers:
+                cooling = await self.cooldown.get(provider.name)
+                if cooling:
+                    chain.append(provider.name)
+                    attempts.append(
+                        {
+                            "provider": provider.name,
+                            "outcome": "skipped_cooldown",
+                            "latency_ms": 0.0,
+                            "cooldown_remaining_seconds": cooling.get(
+                                "remaining_seconds"
+                            ),
+                            "error": f"cooldown:{cooling.get('reason')}",
+                        }
+                    )
+                    continue
+
+                chain.append(provider.name)
+                started_p = time.perf_counter()
+                try:
+                    resp = await provider.run(provider_req)
+                    latency_ms = (time.perf_counter() - started_p) * 1000
+                    raw = resp.raw or {}
+                    raw_contacts = raw.get("contacts") or []
+                    ok = bool(raw_contacts)
+                    outcome = "ok" if ok else "empty"
+                    cost_usd_total += float(raw.get("cost_usd") or 0.0)
+                    if raw.get("resolved_domain"):
+                        resolved_domain = raw.get("resolved_domain")
+                    await self.usage.record_provider(
+                        provider=provider.name,
+                        outcome=outcome,
+                        latency_ms=latency_ms,
+                    )
+                    attempt: dict[str, Any] = {
+                        "provider": provider.name,
+                        "outcome": outcome,
+                        "latency_ms": round(latency_ms, 1),
+                    }
+                    if raw.get("endpoint"):
+                        attempt["endpoint"] = raw.get("endpoint")
+                    if raw.get("endpoint_attempts"):
+                        attempt["endpoint_attempts"] = raw.get("endpoint_attempts")
+                    if not ok:
+                        attempt["error"] = "no contacts returned"
+                    attempts.append(attempt)
+                    if ok:
+                        contacts = [Contact.model_validate(c) for c in raw_contacts][
+                            : req.limit
+                        ]
+                        provider_used = provider.name
+                        break
+                except Exception as exc:  # noqa: BLE001
+                    latency_ms = (time.perf_counter() - started_p) * 1000
+                    logger.warning(
+                        "contact_enrich provider %s failed: %s", provider.name, exc
+                    )
+                    await self.usage.record_provider(
+                        provider=provider.name,
+                        outcome="error",
+                        latency_ms=latency_ms,
+                    )
+                    reason = cooldown_reason_from_error(exc)
+                    cooldown_remaining = None
+                    if reason:
+                        cooldown_remaining = await self.cooldown.mark(
+                            provider.name, reason
+                        )
+                    attempts.append(
+                        {
+                            "provider": provider.name,
+                            "outcome": "error",
+                            "latency_ms": round(latency_ms, 1),
+                            "error": str(exc)[:500],
+                            "cooldown_remaining_seconds": cooldown_remaining or None,
+                            "endpoint": getattr(exc, "endpoint", None),
+                            "endpoint_attempts": getattr(exc, "endpoint_attempts", None),
+                        }
+                    )
+
+            latency_ms = (time.perf_counter() - started) * 1000
+            ok = bool(contacts)
+            failure: RequestFailure | None = None
+            if not ok:
+                if not chain:
+                    failure = RequestFailure(
+                        code="no_providers",
+                        message=(
+                            "contact_enrich failed: no provider configured "
+                            "(set APOLLO_API_KEY / HUNTER_API_KEY)"
+                        ),
+                        reasons=[],
+                    )
+                else:
+                    failure = summarize_provider_attempts(
+                        attempts, capability="contact_enrich"
+                    ) or RequestFailure(
+                        code="empty_result",
+                        message="contact_enrich failed: no contacts found",
+                        reasons=[],
+                    )
+            usage = self._build_usage(
+                provider_used=provider_used,
+                attempts=attempts,
+                openrouter_raw=None,
+                cache_hit=False,
+                latency_ms=latency_ms,
+            )
+            usage.cost_usd = round(cost_usd_total, 6)
+            response = ContactEnrichResponse(
+                company_name=name,
+                domain=resolved_domain,
+                target_role=target_role,
+                provider_used=provider_used,
+                fallback_chain=chain,
+                contacts=contacts,
+                ok=ok,
+                failure=failure,
+                usage=usage,
+                meta={
+                    "cache_hit": False,
+                    "providers_available": [p.name for p in providers],
+                },
+            )
+            if ok:
+                await self.cache.set_json(cache_key, response.model_dump(mode="json"))
+            status = "ok" if ok else "empty"
+            await self.usage.record_request(
+                capability="contact_enrich", status=status, cache_hit=False
+            )
+            self._log_request(
+                capability="contact_enrich",
+                query=f"{name or ''}|{domain or ''}",
+                provider_used=provider_used,
+                fallback_chain=chain,
+                latency_ms=latency_ms,
+                status=status,
+                api_key_hint=api_key_hint,
+                provider_attempts=attempts,
+                failure=failure,
+            )
+            return response
+        except Exception as exc:  # noqa: BLE001
+            await self.usage.record_request(
+                capability="contact_enrich", status="error", cache_hit=False
+            )
+            self._log_request(
+                capability="contact_enrich",
+                query=f"{name or ''}|{domain or ''}",
+                provider_used=None,
+                fallback_chain=chain,
+                latency_ms=(time.perf_counter() - started) * 1000,
+                status="error",
+                api_key_hint=api_key_hint,
+                error=str(exc),
+                provider_attempts=attempts,
+            )
+            raise
+
     async def scrape(self, req: ScrapeRequest, *, api_key_hint: str = "") -> SearchResponse:
         started = time.perf_counter()
         url = str(req.url)
@@ -616,9 +932,10 @@ class SearchService:
                     cache_hit=False,
                     latency_ms=latency_ms,
                 ),
-                meta={"cache_hit": False},
+                meta={"cache_hit": False, "url": url},
             )
-            status = "ok" if response.scrape_results else "empty"
+            failure = self._apply_outcome(response, attempts=scrape_resp["attempts"])
+            status = "ok" if response.ok else "empty"
             await self.usage.record_request(capability="scrape", status=status, cache_hit=False)
             self._log_request(
                 capability="scrape",
@@ -629,6 +946,7 @@ class SearchService:
                 status=status,
                 api_key_hint=api_key_hint,
                 provider_attempts=scrape_resp["attempts"],
+                failure=failure,
             )
             return response
         except Exception as exc:  # noqa: BLE001
@@ -655,6 +973,7 @@ class SearchService:
             "fallback_chain": chain,
             "results": raw.scrape_results,
             "attempts": attempts,
+            "errors": (raw.raw or {}).get("errors") if isinstance(raw.raw, dict) else None,
         }
 
     async def _enrich_company_facets(
