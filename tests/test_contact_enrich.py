@@ -8,13 +8,17 @@ from app.config import Settings
 from app.enrich.contact_normalize import (
     apex_domain,
     confidence_from_percent,
+    normalize_anymailfinder_status,
     normalize_apollo_email_status,
     normalize_hunter_status,
+    role_to_decision_categories,
 )
 from app.normalize.schema import ContactEnrichRequest
-from app.providers.base import ProviderRequest
+from app.providers.base import ProviderRequest, ProviderResponse
 from app.providers.contact_apollo import ApolloContactProvider
+from app.providers.contact_firecrawl import FirecrawlContactProvider
 from app.providers.contact_hunter import HunterContactProvider
+from app.providers.errors import ProviderEndpointError
 from app.services.search import SearchService
 
 
@@ -314,6 +318,213 @@ async def test_contact_enrich_falls_through_to_hunter_on_empty():
     assert resp.provider_used == "hunter"
     assert resp.fallback_chain == ["apollo", "hunter"]
     assert resp.contacts[0].email == "cto@acme.com"
+
+
+# ---------------------------------------------------------------- firecrawl provider
+
+
+def test_anymailfinder_status_and_role_mapping():
+    assert normalize_anymailfinder_status("valid") == "valid"
+    assert normalize_anymailfinder_status("blacklisted") == "invalid"
+    assert normalize_anymailfinder_status("not_found") == "unknown"
+    assert normalize_anymailfinder_status("risky") == "catch_all"
+    assert role_to_decision_categories("Head of Marketing") == ["marketing"]
+    assert role_to_decision_categories("VP Sales") == ["sales"]
+    assert role_to_decision_categories("ceo") == ["ceo"]
+    assert role_to_decision_categories(None) == ["ceo", "marketing", "sales"]
+
+
+def test_firecrawl_provider_availability():
+    on = Settings(firecrawl_api_key="fc", firecrawl_contact_enrich_enabled=True)
+    assert FirecrawlContactProvider(on).available() is True
+    off = Settings(firecrawl_api_key="fc", firecrawl_contact_enrich_enabled=False)
+    assert FirecrawlContactProvider(off).available() is False
+    nokey = Settings(firecrawl_api_key="", firecrawl_contact_api_key="")
+    assert FirecrawlContactProvider(nokey).available() is False
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_provider_parses_alexandria_response():
+    settings = Settings(firecrawl_api_key="fc", firecrawl_contact_enrich_enabled=True)
+    provider = FirecrawlContactProvider(settings)
+    payload = {
+        "success": True,
+        "data": {
+            "alexandria": [
+                {
+                    "provider": "anymailfinder",
+                    "capability": "people/decision-maker",
+                    "creditsCost": 100,
+                    "data": {
+                        "decision_maker_category": "marketing",
+                        "email": "cmo@acme.com",
+                        "email_status": "valid",
+                        "person_full_name": "Mia Marketing",
+                        "person_job_title": "CMO",
+                        "person_linkedin_url": "https://linkedin.com/in/mia",
+                    },
+                }
+            ]
+        },
+    }
+    client = _mock_client(post_responses=[payload])
+    with patch(
+        "app.providers.contact_firecrawl.get_http_client", return_value=client
+    ):
+        out = await provider.run(
+            ProviderRequest(
+                query="Acme",
+                extra={"domain": "acme.com", "target_role": "Head of Marketing", "limit": 10},
+            )
+        )
+    contacts = out.raw["contacts"]
+    assert len(contacts) == 1
+    assert contacts[0]["full_name"] == "Mia Marketing"
+    assert contacts[0]["role"] == "CMO"
+    assert contacts[0]["email"] == "cmo@acme.com"
+    assert contacts[0]["email_status"] == "valid"
+    assert contacts[0]["source_url"] == "https://linkedin.com/in/mia"
+    # Correct Alexandria body + endpoint
+    body = client.post.await_args.kwargs["json"]
+    assert body["alexandria"]["provider"] == "anymailfinder"
+    assert body["alexandria"]["capability"] == "people/decision-maker"
+    assert body["alexandria"]["options"]["decision_maker_category"] == ["marketing"]
+    assert body["alexandria"]["options"]["domain"] == "acme.com"
+    assert client.post.await_args.args[0].endswith("/v2/scrape")
+
+
+@pytest.mark.asyncio
+async def test_firecrawl_403_raises_provider_endpoint_error():
+    settings = Settings(firecrawl_api_key="fc", firecrawl_contact_enrich_enabled=True)
+    provider = FirecrawlContactProvider(settings)
+    import httpx
+
+    resp = MagicMock()
+    resp.status_code = 403
+    resp.json.return_value = {"requiresAction": {"url": "https://firecrawl.dev/terms"}}
+    err = httpx.HTTPStatusError(
+        "403", request=httpx.Request("POST", "https://api.firecrawl.dev/v2/scrape"), response=resp
+    )
+    resp.raise_for_status = MagicMock(side_effect=err)
+    client = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    client.post = AsyncMock(return_value=resp)
+    with patch(
+        "app.providers.contact_firecrawl.get_http_client", return_value=client
+    ):
+        with pytest.raises(ProviderEndpointError):
+            await provider.run(
+                ProviderRequest(query="Acme", extra={"domain": "acme.com", "target_role": "ceo"})
+            )
+
+
+@pytest.mark.asyncio
+async def test_contact_enrich_firecrawl_primary_then_fallback():
+    settings = Settings(
+        firecrawl_api_key="fc",
+        firecrawl_contact_enrich_enabled=True,
+        apollo_api_key="a",
+        hunter_api_key="h",
+        openrouter_api_key="",
+    )
+    service = SearchService(settings=settings)
+    service.cache.get_json = AsyncMock(return_value=None)
+    service.cache.set_json = AsyncMock()
+    service.usage.record_request = AsyncMock()
+    service.usage.record_provider = AsyncMock()
+
+    providers = service.manager.registry.providers_for("contact_enrich")
+    assert providers[0].name == "firecrawl_contact"
+    assert [p.name for p in providers[:3]] == ["firecrawl_contact", "apollo", "hunter"]
+
+    # Firecrawl is the primary and returns a contact → it wins.
+    providers[0].run = AsyncMock(  # type: ignore[method-assign]
+        return_value=ProviderResponse(
+            raw={
+                "provider": "firecrawl_contact",
+                "contacts": [
+                    {
+                        "full_name": "Mia Marketing",
+                        "role": "CMO",
+                        "email": "cmo@acme.com",
+                        "email_status": "valid",
+                        "confidence": 0.9,
+                        "source_url": "https://linkedin.com/in/mia",
+                    }
+                ],
+                "cost_usd": 0.0,
+                "resolved_domain": "acme.com",
+            }
+        )
+    )
+    apollo_spy = AsyncMock()
+    hunter_spy = AsyncMock()
+    providers[1].run = apollo_spy  # type: ignore[method-assign]
+    providers[2].run = hunter_spy  # type: ignore[method-assign]
+
+    resp = await service.contact_enrich(
+        ContactEnrichRequest(name="Acme", domain="acme.com", target_role="CMO")
+    )
+    assert resp.ok is True
+    assert resp.provider_used == "firecrawl_contact"
+    assert resp.contacts[0].email == "cmo@acme.com"
+    apollo_spy.assert_not_called()
+    hunter_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_contact_enrich_firecrawl_terms_falls_back_to_hunter():
+    settings = Settings(
+        firecrawl_api_key="fc",
+        firecrawl_contact_enrich_enabled=True,
+        apollo_api_key="a",
+        hunter_api_key="h",
+        openrouter_api_key="",
+    )
+    service = SearchService(settings=settings)
+    service.cache.get_json = AsyncMock(return_value=None)
+    service.cache.set_json = AsyncMock()
+    service.usage.record_request = AsyncMock()
+    service.usage.record_provider = AsyncMock()
+
+    providers = service.manager.registry.providers_for("contact_enrich")
+    providers[0].run = AsyncMock(  # firecrawl: terms not accepted
+        side_effect=ProviderEndpointError(
+            "firecrawl alexandria not available (HTTP 403)",
+            endpoint="people/decision-maker",
+            endpoint_attempts=[{"status_code": 403, "reason": "terms_or_not_enabled"}],
+        )
+    )
+    providers[1].run = AsyncMock(  # apollo: empty
+        return_value=ProviderResponse(raw={"provider": "apollo", "contacts": []})
+    )
+    providers[2].run = AsyncMock(  # hunter: has a contact
+        return_value=ProviderResponse(
+            raw={
+                "provider": "hunter",
+                "contacts": [
+                    {
+                        "full_name": "John Smith",
+                        "role": "CTO",
+                        "email": "cto@acme.com",
+                        "email_status": "valid",
+                        "confidence": 0.9,
+                        "source_url": "https://acme.com/team",
+                    }
+                ],
+                "cost_usd": 0.0,
+            }
+        )
+    )
+
+    resp = await service.contact_enrich(ContactEnrichRequest(domain="acme.com"))
+    assert resp.ok is True
+    assert resp.provider_used == "hunter"
+    assert resp.fallback_chain == ["firecrawl_contact", "apollo", "hunter"]
+    # The 403 terms error is recorded on the firecrawl attempt.
+    fc_attempt = next(p for p in resp.usage.providers if p.provider == "firecrawl_contact")
+    assert fc_attempt.outcome == "error"
 
 
 def test_capabilities_endpoint_lists_contact_enrich(client):

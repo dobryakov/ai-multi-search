@@ -61,11 +61,24 @@ class Settings(BaseSettings):
     apollo_api_key: str = ""
     hunter_api_key: str = ""
     dropcontact_api_key: str = ""
+    # Firecrawl Alexandria contact path (anymailfinder decision-maker + verify),
+    # primary provider when enabled. Reuses firecrawl_api_key by default; a
+    # dedicated key overrides it. Opt-in so the shared Firecrawl key is not
+    # spent on contacts unless intended.
+    firecrawl_contact_enrich_enabled: bool = True
+    firecrawl_contact_api_key: str = ""
     # Optional per-record USD estimates surfaced in usage.cost_usd. These APIs
     # bill in credits, not USD, so leave 0.0 unless you want an estimate.
     apollo_cost_per_contact_usd: float = 0.0
     hunter_cost_per_request_usd: float = 0.0
     dropcontact_cost_per_request_usd: float = 0.0
+    firecrawl_contact_cost_per_contact_usd: float = 0.0
+
+    def resolved_firecrawl_contact_key(self) -> str:
+        return (
+            self.firecrawl_contact_api_key.strip()
+            or self.firecrawl_api_key.strip()
+        )
 
     http_timeout_seconds: float = 30.0
     scrape_max_bytes: int = 2_000_000

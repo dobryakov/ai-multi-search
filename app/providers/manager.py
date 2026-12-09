@@ -15,6 +15,7 @@ from app.providers.cooldown import (
 )
 from app.providers.contact_apollo import ApolloContactProvider
 from app.providers.contact_dropcontact import DropcontactContactProvider
+from app.providers.contact_firecrawl import FirecrawlContactProvider
 from app.providers.contact_hunter import HunterContactProvider
 from app.providers.person_scrapingdog import ScrapingdogCompanyProvider, ScrapingdogPeopleProvider
 from app.providers.person_slug import linkedin_people_query, linkedin_person_slug
@@ -243,6 +244,8 @@ def build_default_providers(settings: Settings | None = None) -> list[BaseProvid
         Crawl4AIProvider(settings),
         FirecrawlScrapeProvider(settings),
         # Contact enrichment (decision-maker + verified email). Key-gated.
+        # Firecrawl Alexandria is primary (priority 5); falls back to the rest.
+        FirecrawlContactProvider(settings),
         ApolloContactProvider(settings),
         HunterContactProvider(settings),
         DropcontactContactProvider(settings),
