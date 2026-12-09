@@ -88,6 +88,15 @@ class HunterContactProvider(BaseProvider):
         )
 
     @staticmethod
+    def _role_matches(position: str, target_role: str) -> bool:
+        """Token-based role match: any word from target_role found in position."""
+        if not target_role:
+            return True
+        pos_lower = position.lower()
+        tokens = [t for t in target_role.replace("-", " ").split() if len(t) > 2]
+        return bool(tokens) and any(tok in pos_lower for tok in tokens)
+
+    @staticmethod
     def _to_contacts(
         emails: list[dict[str, Any]], *, domain: str, target_role: str
     ) -> list[Contact]:
@@ -96,7 +105,7 @@ class HunterContactProvider(BaseProvider):
             if not isinstance(item, dict):
                 continue
             position = str(item.get("position") or "")
-            if target_role and target_role not in position.lower():
+            if not HunterContactProvider._role_matches(position, target_role):
                 continue
             full_name = " ".join(
                 p

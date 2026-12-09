@@ -180,6 +180,49 @@ async def test_hunter_skips_without_domain():
     assert out.raw["endpoint_attempts"][0]["reason"] == "no_domain"
 
 
+@pytest.mark.asyncio
+async def test_hunter_role_filter_token_match():
+    """Token-based filter: 'Head of Marketing' matches position 'VP Marketing'."""
+    settings = Settings(hunter_api_key="test-key")
+    provider = HunterContactProvider(settings)
+    payload = {
+        "data": {
+            "emails": [
+                {
+                    "value": "vp@acme.com",
+                    "first_name": "Alice",
+                    "last_name": "Wu",
+                    "position": "VP Marketing",
+                    "confidence": 90,
+                    "verification": {"status": "deliverable"},
+                    "sources": [],
+                },
+                {
+                    "value": "eng@acme.com",
+                    "first_name": "Bob",
+                    "last_name": "Lee",
+                    "position": "Software Engineer",
+                    "confidence": 80,
+                    "verification": {"status": "deliverable"},
+                    "sources": [],
+                },
+            ]
+        }
+    }
+    client = _mock_client(get_json=payload)
+    with patch("app.providers.contact_hunter.get_http_client", return_value=client):
+        out = await provider.run(
+            ProviderRequest(
+                query="",
+                extra={"domain": "acme.com", "target_role": "head of marketing", "limit": 10},
+            )
+        )
+    contacts = out.raw["contacts"]
+    # "marketing" token matches "VP Marketing" but not "Software Engineer"
+    assert len(contacts) == 1
+    assert contacts[0]["email"] == "vp@acme.com"
+
+
 def test_provider_availability_gated_by_key():
     assert ApolloContactProvider(Settings(apollo_api_key="")).available() is False
     assert ApolloContactProvider(Settings(apollo_api_key="k")).available() is True
