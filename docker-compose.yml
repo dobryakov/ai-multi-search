@@ -7,6 +7,7 @@ services:
     environment:
       REDIS_URL: redis://redis:6379/0
       SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
+      LOG_DIR: /app/logs
     depends_on:
       redis:
         condition: service_healthy
@@ -14,6 +15,8 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:18100:8000"
+    volumes:
+      - ./logs:/app/logs
     restart: unless-stopped
     networks: [internal, caddy]
     logging:

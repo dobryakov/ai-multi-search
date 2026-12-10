@@ -100,6 +100,22 @@ class _FirecrawlBase(BaseProvider):
         )
 
 
+def _firecrawl_search_items(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize Firecrawl search JSON (v2 ``data.web``; legacy list/results)."""
+    raw = payload.get("data")
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        items = raw.get("web") or raw.get("results") or []
+    else:
+        items = payload.get("web") or []
+    if isinstance(items, dict):
+        items = items.get("web") or items.get("results") or []
+    if not isinstance(items, list):
+        return []
+    return [item for item in items if isinstance(item, dict)]
+
+
 class FirecrawlSearchProvider(_FirecrawlBase):
     name = "firecrawl_search"
     capability = "web_search"
@@ -108,10 +124,9 @@ class FirecrawlSearchProvider(_FirecrawlBase):
 
     async def run(self, request: ProviderRequest) -> ProviderResponse:
         payload = {"query": request.query, "limit": request.limit}
-        data, _kid = await self._post_json("/v1/search", payload)
-        items = data.get("data") or data.get("web") or []
-        if isinstance(items, dict):
-            items = items.get("results") or []
+        # Firecrawl removed /v1/search (410 ENDPOINT_REMOVED); v2 returns data.web[].
+        data, _kid = await self._post_json("/v2/search", payload)
+        items = _firecrawl_search_items(data)
         results = [
             SearchResultItem(
                 title=item.get("title") or "",
@@ -120,7 +135,6 @@ class FirecrawlSearchProvider(_FirecrawlBase):
                 source=self.name,
             )
             for item in items[: request.limit]
-            if isinstance(item, dict)
         ]
         return ProviderResponse(results=results, raw=data)
 
@@ -136,7 +150,8 @@ class FirecrawlScrapeProvider(_FirecrawlBase):
             "url": request.url,
             "formats": request.formats or ["markdown"],
         }
-        data, _kid = await self._post_json("/v1/scrape", payload)
+        # Firecrawl removed /v1/scrape (410 ENDPOINT_REMOVED).
+        data, _kid = await self._post_json("/v2/scrape", payload)
         body = data.get("data") or data
         if not isinstance(body, dict):
             body = {}

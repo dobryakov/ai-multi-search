@@ -113,6 +113,11 @@ class ProviderAttemptUsage(BaseModel):
     cooldown_remaining_seconds: int | None = None
     endpoint: str | None = None
     endpoint_attempts: list[dict[str, Any]] | None = None
+    # When the upstream response exposes spend (Firecrawl credits, estimated USD, …).
+    cost_usd: float | None = None
+    credits: float | None = None
+    credits_estimated: bool | None = None
+    key_id: str | None = None
 
 
 class FailureReason(BaseModel):
@@ -161,8 +166,8 @@ class RequestUsage(BaseModel):
     openrouter: OpenRouterRequestUsage | None = None
     cost_usd: float = 0.0
     notes: str | None = (
-        "cost_usd is billed USD known for this request (OpenRouter/Jev). "
-        "Search/scrape providers are counted in providers[] but rarely expose per-call USD. "
+        "cost_usd sums known USD for this request (OpenRouter/Jev + provider estimates). "
+        "Provider-native credits (e.g. Firecrawl) are on providers[].credits when exposed. "
         "When results are empty, see top-level failure for a human-readable summary."
     )
 

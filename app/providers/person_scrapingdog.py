@@ -14,6 +14,7 @@ from app.providers.scrapingdog_profile import (
     fetch_scrapingdog_profile,
     resolve_premium,
 )
+from app.providers.spend import scrapingdog_credit_estimate
 
 _API_KEY_RE = re.compile(r"(api_key=)[^&]+", re.I)
 
@@ -158,6 +159,14 @@ class ScrapingdogPeopleProvider(BaseProvider):
                     content=str(about) if about else None,
                 )
             )
+        spend = scrapingdog_credit_estimate(
+            endpoint="profile", profile_type="profile", premium=premium
+        )
+        for row in endpoint_attempts:
+            if isinstance(row, dict) and not row.get("skipped"):
+                row.update(
+                    {k: spend[k] for k in ("credits", "credits_estimated") if k in spend}
+                )
         return ProviderResponse(
             results=results,
             raw={
@@ -165,6 +174,7 @@ class ScrapingdogPeopleProvider(BaseProvider):
                 "endpoint_attempts": endpoint_attempts,
                 "items": data,
                 "premium": premium,
+                **spend,
             },
         )
 
@@ -257,6 +267,14 @@ class ScrapingdogCompanyProvider(BaseProvider):
                     content=item.get("description"),
                 )
             )
+        spend = scrapingdog_credit_estimate(
+            endpoint="profile", profile_type="company", premium=premium
+        )
+        for row in endpoint_attempts:
+            if isinstance(row, dict) and not row.get("skipped"):
+                row.update(
+                    {k: spend[k] for k in ("credits", "credits_estimated") if k in spend}
+                )
         return ProviderResponse(
             results=results,
             raw={
@@ -264,5 +282,6 @@ class ScrapingdogCompanyProvider(BaseProvider):
                 "endpoint_attempts": endpoint_attempts,
                 "items": data,
                 "premium": premium,
+                **spend,
             },
         )

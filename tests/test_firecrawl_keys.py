@@ -14,7 +14,29 @@ from app.providers.firecrawl_keys import (
     firecrawl_key_id,
 )
 from app.providers.contact_firecrawl import FirecrawlContactProvider
-from app.providers.web_firecrawl import FirecrawlSearchProvider
+from app.providers.web_firecrawl import (
+    FirecrawlSearchProvider,
+    _firecrawl_search_items,
+)
+
+
+def test_firecrawl_search_items_v2_web():
+    items = _firecrawl_search_items(
+        {
+            "success": True,
+            "data": {
+                "web": [
+                    {
+                        "url": "https://example.com",
+                        "title": "Ex",
+                        "description": "d",
+                    }
+                ]
+            },
+        }
+    )
+    assert len(items) == 1
+    assert items[0]["url"] == "https://example.com"
 
 
 def test_resolved_firecrawl_keys_single():
@@ -63,19 +85,22 @@ async def test_failover_on_429_uses_second_key():
     cooldown = ProviderCooldownout(cache=cache, settings=settings)
     provider = FirecrawlSearchProvider(settings=settings, cooldown=cooldown)
 
-    req_a = httpx.Request("POST", "https://api.firecrawl.dev/v1/search")
+    req_a = httpx.Request("POST", "https://api.firecrawl.dev/v2/search")
     resp_429 = httpx.Response(429, request=req_a, text="rate limited")
     resp_ok = httpx.Response(
         200,
         request=req_a,
         json={
-            "data": [
-                {
-                    "title": "Hit",
-                    "url": "https://example.com",
-                    "description": "ok",
-                }
-            ]
+            "success": True,
+            "data": {
+                "web": [
+                    {
+                        "title": "Hit",
+                        "url": "https://example.com",
+                        "description": "ok",
+                    }
+                ]
+            },
         },
     )
 
@@ -113,7 +138,7 @@ async def test_no_failover_on_400():
     cooldown = ProviderCooldownout(cache=cache, settings=settings)
     provider = FirecrawlSearchProvider(settings=settings, cooldown=cooldown)
 
-    req = httpx.Request("POST", "https://api.firecrawl.dev/v1/search")
+    req = httpx.Request("POST", "https://api.firecrawl.dev/v2/search")
     resp_400 = httpx.Response(400, request=req, text="bad request")
 
     mock_client = AsyncMock()
@@ -145,11 +170,16 @@ async def test_skip_already_cooling_key():
     await cooldown.mark(firecrawl_key_cooldown_name("fc-primaryxxxxx"), "manual")
     provider = FirecrawlSearchProvider(settings=settings, cooldown=cooldown)
 
-    req = httpx.Request("POST", "https://api.firecrawl.dev/v1/search")
+    req = httpx.Request("POST", "https://api.firecrawl.dev/v2/search")
     resp_ok = httpx.Response(
         200,
         request=req,
-        json={"data": [{"title": "t", "url": "https://x", "description": "s"}]},
+        json={
+            "success": True,
+            "data": {
+                "web": [{"title": "t", "url": "https://x", "description": "s"}]
+            },
+        },
     )
     mock_client = AsyncMock()
     mock_client.post = AsyncMock(return_value=resp_ok)

@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"
     port: int = 8000
     log_level: str = "INFO"
+    # Directory for rotating app.log (mounted to host ./logs in docker-compose).
+    log_dir: str = "logs"
 
     # Comma-separated bearer keys. Empty = auth disabled (local only).
     api_keys: str = ""

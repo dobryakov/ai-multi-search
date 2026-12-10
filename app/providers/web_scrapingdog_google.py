@@ -8,6 +8,7 @@ from app.config import Settings, get_settings
 from app.normalize.schema import SearchResultItem
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
 from app.providers.http_util import get_http_client
+from app.providers.spend import scrapingdog_credit_estimate
 
 _API_KEY_RE = re.compile(r"(api_key=)[^&]+", re.I)
 
@@ -90,13 +91,19 @@ class ScrapingdogGoogleProvider(BaseProvider):
                     extra=_redact_secrets(extra),
                 )
             )
+        spend = scrapingdog_credit_estimate(endpoint="google")
+        attempt = {
+            "endpoint": "google",
+            "type": None,
+            "status_code": resp.status_code,
+            **{k: spend[k] for k in ("credits", "credits_estimated") if k in spend},
+        }
         return ProviderResponse(
             results=results,
             raw={
                 "endpoint": "google",
-                "endpoint_attempts": [
-                    {"endpoint": "google", "type": None, "status_code": resp.status_code}
-                ],
+                "endpoint_attempts": [attempt],
                 "items": data if isinstance(data, list) else data,
+                **spend,
             },
         )

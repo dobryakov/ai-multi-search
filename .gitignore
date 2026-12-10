@@ -12,5 +12,7 @@ htmlcov/
 dist/
 build/
 *.log
+logs/*
+!logs/.gitkeep
 .DS_Store
 data/

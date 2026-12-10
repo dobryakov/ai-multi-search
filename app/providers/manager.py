@@ -32,6 +32,7 @@ from app.providers.web_searxng import SearxngProvider
 from app.providers.web_serpapi import SerpApiCompanyProvider, SerpApiPersonProvider, SerpApiProvider
 from app.providers.web_serper import SerperCompanyProvider, SerperPersonProvider, SerperProvider
 from app.providers.web_tavily import TavilyProvider
+from app.providers.spend import extract_provider_spend
 from app.usage.tracker import UsageTracker, get_usage_tracker
 
 logger = logging.getLogger(__name__)
@@ -162,6 +163,7 @@ class ProviderManager:
                         attempt["endpoint"] = response.raw.get("endpoint")
                     if response.raw.get("endpoint_attempts"):
                         attempt["endpoint_attempts"] = response.raw.get("endpoint_attempts")
+                    attempt.update(extract_provider_spend(response.raw))
                 attempts.append(attempt)
                 if ok:
                     if capability != "scrape":

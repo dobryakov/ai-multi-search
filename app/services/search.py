@@ -43,6 +43,11 @@ from app.providers.cooldown import (
 )
 from app.providers.errors import ProviderEndpointError
 from app.providers.manager import ProviderManager, build_default_manager
+from app.providers.spend import (
+    extract_provider_spend,
+    format_provider_spend,
+    scrapingdog_credit_estimate,
+)
 from app.providers.scrapingdog_profile import (
     COOLDOWN_ALIASES,
     PROVIDER_NAME as SCRAPINGDOG_PROFILE,
@@ -138,6 +143,8 @@ class SearchService:
             outcome = item.get("outcome") or "error"
             if outcome not in {"ok", "empty", "error", "skipped_cooldown"}:
                 outcome = "error"
+            cost_usd = item.get("cost_usd")
+            credits = item.get("credits")
             out.append(
                 ProviderAttemptUsage(
                     provider=str(item.get("provider") or "unknown"),
@@ -147,6 +154,12 @@ class SearchService:
                     cooldown_remaining_seconds=item.get("cooldown_remaining_seconds"),
                     endpoint=item.get("endpoint"),
                     endpoint_attempts=item.get("endpoint_attempts"),
+                    cost_usd=float(cost_usd) if cost_usd is not None else None,
+                    credits=float(credits) if credits is not None else None,
+                    credits_estimated=bool(item["credits_estimated"])
+                    if item.get("credits_estimated") is not None
+                    else None,
+                    key_id=str(item["key_id"]) if item.get("key_id") else None,
                 )
             )
         return out
@@ -161,13 +174,16 @@ class SearchService:
         latency_ms: float,
     ) -> RequestUsage:
         openrouter = self._openrouter_block(openrouter_raw)
+        providers = self._provider_blocks(attempts)
+        provider_cost = sum(float(p.cost_usd or 0.0) for p in providers)
+        or_cost = float(openrouter.cost_usd) if openrouter else 0.0
         return RequestUsage(
             cache_hit=cache_hit,
             latency_ms=round(latency_ms, 1),
             provider_used=provider_used,
-            providers=self._provider_blocks(attempts),
+            providers=providers,
             openrouter=openrouter,
-            cost_usd=float(openrouter.cost_usd) if openrouter else 0.0,
+            cost_usd=round(or_cost + provider_cost, 6),
         )
 
     @staticmethod
@@ -228,9 +244,10 @@ class SearchService:
     ) -> None:
         or_cost = (openrouter_usage or {}).get("cost_usd")
         failure_bit = format_failure_for_log(failure)
+        spend_bit = format_provider_spend(provider_attempts)
         line = (
             "search capability=%s status=%s provider=%s latency_ms=%.1f key=%s chain=%s "
-            "openrouter_cost=%s attempts=%s query=%r%s%s"
+            "openrouter_cost=%s provider_spend=%s attempts=%s query=%r%s%s"
         )
         args = (
             capability,
@@ -240,6 +257,7 @@ class SearchService:
             api_key_hint or "-",
             ",".join(fallback_chain),
             or_cost,
+            spend_bit or "-",
             len(provider_attempts or []),
             query[:200],
             f" error={error}" if error else "",
@@ -567,12 +585,27 @@ class SearchService:
                 premium=premium,
             )
             latency_ms = (time.perf_counter() - started) * 1000
+            spend = scrapingdog_credit_estimate(
+                endpoint="profile",
+                profile_type="profile" if req.type == "person" else "company",
+                premium=premium,
+            )
+            for row in endpoint_attempts:
+                if isinstance(row, dict) and not row.get("skipped"):
+                    row.update(
+                        {
+                            k: spend[k]
+                            for k in ("credits", "credits_estimated")
+                            if k in spend
+                        }
+                    )
             attempt = {
                 "provider": SCRAPINGDOG_PROFILE,
                 "outcome": "ok",
                 "latency_ms": round(latency_ms, 1),
                 "endpoint": "profile",
                 "endpoint_attempts": endpoint_attempts,
+                **extract_provider_spend({"endpoint_attempts": endpoint_attempts, **spend}),
             }
             provider_attempts = [attempt]
             await self.usage.record_provider(
@@ -798,6 +831,7 @@ class SearchService:
                         attempt["endpoint"] = raw.get("endpoint")
                     if raw.get("endpoint_attempts"):
                         attempt["endpoint_attempts"] = raw.get("endpoint_attempts")
+                    attempt.update(extract_provider_spend(raw))
                     if not ok:
                         attempt["error"] = "no contacts returned"
                     attempts.append(attempt)
