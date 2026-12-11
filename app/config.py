@@ -78,6 +78,11 @@ class Settings(BaseSettings):
     hunter_cost_per_request_usd: float = 0.0
     dropcontact_cost_per_request_usd: float = 0.0
     firecrawl_contact_cost_per_contact_usd: float = 0.0
+    # AI web-search fallback for contact_enrich (OpenRouter Perplexity).
+    # Gated per-request via ContactEnrichRequest.ai_search (default False);
+    # these settings only pick model / timeout when the caller opts in.
+    perplexity_contact_model: str = "perplexity/sonar-pro-search"
+    perplexity_contact_timeout_seconds: float = 45.0
 
     def resolved_firecrawl_keys(self) -> list[str]:
         """Ordered unique Firecrawl API keys (pool or single FIRECRAWL_API_KEY)."""

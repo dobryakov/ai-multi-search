@@ -32,6 +32,8 @@ class BaseProvider(ABC):
     priority: int = 100
     # Relative cost units (lower preferred when priority ties).
     cost: int = 50
+    # When True, only included in contact_enrich if request.ai_search=True.
+    requires_ai_search: bool = False
 
     def available(self) -> bool:
         return True

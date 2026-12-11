@@ -57,12 +57,16 @@ class ContactEnrichRequest(BaseModel):
 
     Provide at least one of ``name`` or ``domain``. ``target_role`` narrows
     the people returned (e.g. "Head of Marketing", "CTO").
+
+    ``ai_search`` (default False) opts into the last-resort OpenRouter /
+    Perplexity web-search provider after structured contact providers.
     """
 
     name: str | None = Field(default=None, max_length=300)
     domain: str | None = Field(default=None, max_length=253)
     target_role: str | None = Field(default=None, max_length=200)
     limit: int = Field(default=10, ge=1, le=25)
+    ai_search: bool = False
 
     @model_validator(mode="after")
     def _require_name_or_domain(self) -> "ContactEnrichRequest":

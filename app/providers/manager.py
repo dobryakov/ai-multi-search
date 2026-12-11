@@ -17,6 +17,7 @@ from app.providers.contact_apollo import ApolloContactProvider
 from app.providers.contact_dropcontact import DropcontactContactProvider
 from app.providers.contact_firecrawl import FirecrawlContactProvider
 from app.providers.contact_hunter import HunterContactProvider
+from app.providers.contact_perplexity import PerplexityContactProvider
 from app.providers.person_scrapingdog import ScrapingdogCompanyProvider, ScrapingdogPeopleProvider
 from app.providers.person_slug import linkedin_people_query, linkedin_person_slug
 from app.providers.scrape_crawl4ai import Crawl4AIProvider
@@ -251,6 +252,8 @@ def build_default_providers(settings: Settings | None = None) -> list[BaseProvid
         ApolloContactProvider(settings),
         HunterContactProvider(settings),
         DropcontactContactProvider(settings),
+        # Last-resort AI web search; only used when request.ai_search=True.
+        PerplexityContactProvider(settings),
     ]
 
 

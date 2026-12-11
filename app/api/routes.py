@@ -103,8 +103,9 @@ async def contact_enrich(
     """Find decision-maker contacts (+ verified email) for a company.
 
     Provide at least one of name or domain. Dynamic provider chain
-    (Apollo → Hunter → Dropcontact), key-gated. Returns ok=false with a
-    failure summary when no provider is configured or no contact is found.
+    (Firecrawl → Apollo → Hunter → Dropcontact; optional Perplexity when
+    ai_search=true), key-gated. Returns ok=false with a failure summary when
+    no provider is configured or no contact is found.
     """
     cache = get_cache()
     allowed = await cache.check_rate_limit(api_key)

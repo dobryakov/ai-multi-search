@@ -714,20 +714,23 @@ class SearchService:
     ) -> ContactEnrichResponse:
         """Find decision-maker contacts (+ verified email) for a company.
 
-        Dynamic provider chain (Apollo → Hunter → Dropcontact), each key-gated,
-        with provider cooldown on 401/402/429. First provider returning at least
-        one contact wins; empty/skip continues the chain.
+        Dynamic provider chain (Firecrawl → Apollo → Hunter → Dropcontact,
+        optional Perplexity when ``ai_search=True``), each key-gated, with
+        provider cooldown on 401/402/429. First provider returning at least one
+        contact wins; empty/skip continues the chain.
         """
         started = time.perf_counter()
         name = (req.name or "").strip() or None
         domain = (req.domain or "").strip() or None
         target_role = (req.target_role or "").strip() or None
+        ai_search = bool(req.ai_search)
 
         cache_params = {
             "name": name,
             "domain": domain,
             "target_role": target_role,
             "limit": req.limit,
+            "ai_search": ai_search,
             "contact_enrich_schema": 1,
         }
         cache_key = self.cache.make_key(
@@ -775,11 +778,16 @@ class SearchService:
                 "domain": domain,
                 "target_role": target_role,
                 "limit": req.limit,
+                "ai_search": ai_search,
             },
         )
         providers = self.manager.registry.providers_for(
             "contact_enrich", only_available=True
         )
+        if not ai_search:
+            providers = [
+                p for p in providers if not getattr(p, "requires_ai_search", False)
+            ]
         chain: list[str] = []
         attempts: list[dict[str, Any]] = []
         contacts: list[Contact] = []
@@ -910,6 +918,7 @@ class SearchService:
                 usage=usage,
                 meta={
                     "cache_hit": False,
+                    "ai_search": ai_search,
                     "providers_available": [p.name for p in providers],
                 },
             )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -18,6 +19,7 @@ from app.providers.base import ProviderRequest, ProviderResponse
 from app.providers.contact_apollo import ApolloContactProvider
 from app.providers.contact_firecrawl import FirecrawlContactProvider
 from app.providers.contact_hunter import HunterContactProvider
+from app.providers.contact_perplexity import PerplexityContactProvider
 from app.providers.errors import ProviderEndpointError
 from app.services.search import SearchService
 
@@ -603,3 +605,258 @@ def test_capabilities_endpoint_lists_contact_enrich(client):
     assert r.status_code == 200
     names = [c["name"] for c in r.json()["capabilities"]]
     assert "contact_enrich" in names
+
+
+# ---------------------------------------------------------------- perplexity / ai_search
+
+
+def test_ai_search_defaults_false():
+    req = ContactEnrichRequest(domain="acme.com")
+    assert req.ai_search is False
+
+
+def test_perplexity_available_needs_openrouter_key():
+    assert (
+        PerplexityContactProvider(Settings(openrouter_api_key="", llm_api_key="")).available()
+        is False
+    )
+    assert (
+        PerplexityContactProvider(Settings(openrouter_api_key="sk-or")).available() is True
+    )
+    assert PerplexityContactProvider(Settings(openrouter_api_key="sk-or")).requires_ai_search is True
+    assert PerplexityContactProvider(Settings(openrouter_api_key="sk-or")).priority == 50
+
+
+@pytest.mark.asyncio
+async def test_perplexity_parses_openrouter_json_and_caps_confidence():
+    settings = Settings(openrouter_api_key="sk-or", perplexity_contact_model="perplexity/sonar-pro-search")
+    provider = PerplexityContactProvider(settings)
+    or_payload = {
+        "id": "gen-1",
+        "model": "perplexity/sonar-pro-search",
+        "choices": [
+            {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "contacts": [
+                                {
+                                    "full_name": "Julian Lübke",
+                                    "role": "Founder",
+                                    "linkedin_url": "https://linkedin.com/in/julian",
+                                    "email": None,
+                                    "confidence": 0.95,
+                                },
+                                {
+                                    "full_name": "Philipp Hoffmann",
+                                    "role": "Founder",
+                                    "linkedin_url": None,
+                                    "email": "not-an-email",
+                                    "confidence": 0.8,
+                                },
+                                {"full_name": "", "role": "CEO", "confidence": 1.0},
+                            ]
+                        }
+                    ),
+                    "annotations": [
+                        {
+                            "type": "url_citation",
+                            "url_citation": {
+                                "url": "https://deeploi.io/imprint",
+                                "title": "Imprint",
+                                "start_index": 0,
+                                "end_index": 0,
+                            },
+                        }
+                    ],
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 20, "cost": 0.0123},
+    }
+    client = AsyncMock()
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    http_resp = MagicMock()
+    http_resp.raise_for_status = MagicMock()
+    http_resp.json.return_value = or_payload
+    client.post = AsyncMock(return_value=http_resp)
+
+    with patch("app.providers.contact_perplexity.httpx.AsyncClient", return_value=client):
+        resp = await provider.run(
+            ProviderRequest(
+                query="deeploi",
+                extra={"domain": "deeploi.io", "limit": 5},
+            )
+        )
+
+    contacts = resp.raw["contacts"]
+    assert len(contacts) == 2
+    assert contacts[0]["full_name"] == "Julian Lübke"
+    assert contacts[0]["confidence"] == 0.55  # capped
+    assert contacts[0]["source_url"] == ""
+    assert contacts[0]["email_status"] == "unknown"
+    assert contacts[0]["extra"]["source_url_precision"] == "none"
+    assert contacts[0]["extra"]["citations"][0]["url"] == "https://deeploi.io/imprint"
+    assert contacts[1]["email"] is None  # invalid email dropped
+    assert resp.raw["cost_usd"] == 0.0123
+    # Perplexity rejects json_object; request must not send response_format.
+    posted = client.post.await_args.kwargs["json"]
+    assert "response_format" not in posted
+
+
+@pytest.mark.asyncio
+async def test_contact_enrich_ai_search_off_skips_perplexity():
+    settings = Settings(
+        apollo_api_key="",
+        hunter_api_key="",
+        openrouter_api_key="sk-or",
+        firecrawl_api_key="",
+        firecrawl_api_keys="",
+        firecrawl_contact_api_key="",
+        firecrawl_contact_enrich_enabled=False,
+    )
+    service = SearchService(settings=settings)
+    service.cache.get_json = AsyncMock(return_value=None)
+    service.cache.set_json = AsyncMock()
+    service.usage.record_request = AsyncMock()
+    service.usage.record_provider = AsyncMock()
+
+    providers = service.manager.registry.providers_for("contact_enrich")
+    names = [p.name for p in providers]
+    assert "perplexity_contact" in names
+    perplexity = next(p for p in providers if p.name == "perplexity_contact")
+    spy = AsyncMock()
+    perplexity.run = spy  # type: ignore[method-assign]
+
+    resp = await service.contact_enrich(
+        ContactEnrichRequest(domain="acme.com", ai_search=False)
+    )
+    assert resp.ok is False
+    assert "perplexity_contact" not in resp.fallback_chain
+    assert resp.meta.get("ai_search") is False
+    spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_contact_enrich_ai_search_uses_perplexity_last():
+    settings = Settings(
+        apollo_api_key="a",
+        hunter_api_key="",
+        openrouter_api_key="sk-or",
+        firecrawl_api_key="",
+        firecrawl_api_keys="",
+        firecrawl_contact_api_key="",
+        firecrawl_contact_enrich_enabled=False,
+    )
+    service = SearchService(settings=settings)
+    service.cache.get_json = AsyncMock(return_value=None)
+    service.cache.set_json = AsyncMock()
+    service.usage.record_request = AsyncMock()
+    service.usage.record_provider = AsyncMock()
+
+    providers = service.manager.registry.providers_for("contact_enrich")
+    assert [p.name for p in providers] == ["apollo", "perplexity_contact"]
+
+    async def empty_apollo(_request):  # noqa: ANN001
+        return ProviderResponse(
+            raw={
+                "provider": "apollo",
+                "contacts": [],
+                "cost_usd": 0.0,
+                "endpoint": "mixed_people/search",
+            }
+        )
+
+    async def fake_perplexity(_request):  # noqa: ANN001
+        return ProviderResponse(
+            raw={
+                "provider": "perplexity_contact",
+                "contacts": [
+                    {
+                        "full_name": "Aaron Katz",
+                        "role": "CEO",
+                        "linkedin_url": "",
+                        "email": None,
+                        "email_status": "unknown",
+                        "confidence": 0.55,
+                        "source_url": "",
+                        "extra": {
+                            "provider": "perplexity_contact",
+                            "source_url_precision": "none",
+                            "citations": [],
+                        },
+                    }
+                ],
+                "cost_usd": 0.009,
+                "endpoint": "chat/completions",
+            }
+        )
+
+    providers[0].run = AsyncMock(side_effect=empty_apollo)  # type: ignore[method-assign]
+    providers[1].run = AsyncMock(side_effect=fake_perplexity)  # type: ignore[method-assign]
+
+    resp = await service.contact_enrich(
+        ContactEnrichRequest(domain="clickhouse.com", ai_search=True)
+    )
+    assert resp.ok is True
+    assert resp.provider_used == "perplexity_contact"
+    assert resp.fallback_chain == ["apollo", "perplexity_contact"]
+    assert resp.contacts[0].full_name == "Aaron Katz"
+    assert resp.usage.cost_usd == 0.009
+    assert resp.meta.get("ai_search") is True
+
+
+@pytest.mark.asyncio
+async def test_contact_enrich_perplexity_402_goes_cooldown():
+    import httpx
+
+    from app.cache.redis import Cache
+    from app.providers.cooldown import ProviderCooldownout
+
+    settings = Settings(
+        apollo_api_key="",
+        hunter_api_key="",
+        openrouter_api_key="sk-or",
+        firecrawl_api_key="",
+        firecrawl_api_keys="",
+        firecrawl_contact_api_key="",
+        firecrawl_contact_enrich_enabled=False,
+        provider_cooldown_seconds=600,
+        redis_url="redis://localhost:9/0",
+    )
+    cache = Cache(settings)
+    cache._redis = None
+    service = SearchService(settings=settings)
+    service.cache = cache
+    service.cache.get_json = AsyncMock(return_value=None)
+    service.cache.set_json = AsyncMock()
+    service.usage.record_request = AsyncMock()
+    service.usage.record_provider = AsyncMock()
+    service.cooldown = ProviderCooldownout(cache=cache, settings=settings)
+
+    providers = service.manager.registry.providers_for("contact_enrich")
+    perplexity = next(p for p in providers if p.name == "perplexity_contact")
+
+    async def boom(_request):  # noqa: ANN001
+        req = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+        resp = httpx.Response(402, request=req, text="Payment Required")
+        raise httpx.HTTPStatusError("Payment Required", request=req, response=resp)
+
+    perplexity.run = AsyncMock(side_effect=boom)  # type: ignore[method-assign]
+
+    resp1 = await service.contact_enrich(
+        ContactEnrichRequest(domain="acme.com", ai_search=True)
+    )
+    assert resp1.ok is False
+    assert resp1.fallback_chain == ["perplexity_contact"]
+    attempt = resp1.usage.providers[0]
+    assert attempt.outcome == "error"
+    assert attempt.cooldown_remaining_seconds == 600
+    assert await service.cooldown.is_active("perplexity_contact")
+
+    resp2 = await service.contact_enrich(
+        ContactEnrichRequest(domain="acme.com", ai_search=True)
+    )
+    assert resp2.fallback_chain == ["perplexity_contact"]
+    assert resp2.usage.providers[0].outcome == "skipped_cooldown"
