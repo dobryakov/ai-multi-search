@@ -8,9 +8,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import __version__
 from app.api.routes import router as api_router
+from app.auth.api_keys import AuthError, authenticate_bearer
 from app.cache.redis import Cache, get_cache, set_cache
 from app.config import Settings, get_settings
 from app.mcp_server import bind_search_service, create_mcp, mcp_asgi_app
@@ -21,6 +23,22 @@ from app.usage.tracker import UsageTracker, set_usage_tracker
 
 logger = logging.getLogger(__name__)
 _FILE_LOGGING_READY = False
+
+
+class RequireBearerMiddleware(BaseHTTPMiddleware):
+    """Fail-closed Bearer check for every path, including /docs and /openapi.json."""
+
+    async def dispatch(self, request: Request, call_next):
+        try:
+            authenticate_bearer(request.headers.get("authorization"))
+        except AuthError as exc:
+            headers = {"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None
+            return JSONResponse(
+                {"detail": exc.detail},
+                status_code=exc.status_code,
+                headers=headers,
+            )
+        return await call_next(request)
 
 
 def configure_logging(settings: Settings) -> None:
@@ -121,6 +139,8 @@ def create_app() -> FastAPI:
         version=__version__,
         lifespan=lifespan,
     )
+    # Covers /health, /docs, /redoc, /openapi.json, /v1/*, /ready, and /mcp mount.
+    app.add_middleware(RequireBearerMiddleware)
     app.include_router(api_router)
     app.mount("/mcp", mcp_mount)
 

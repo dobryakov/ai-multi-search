@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     # Directory for rotating app.log (mounted to host ./logs in docker-compose).
     log_dir: str = "logs"
 
-    # Comma-separated bearer keys. Empty = auth disabled (local only).
+    # Comma-separated bearer keys. Empty = fail-closed (API/MCP refuse requests).
     api_keys: str = ""
 
     redis_url: str = "redis://redis:6379/0"

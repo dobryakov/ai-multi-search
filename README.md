@@ -19,7 +19,7 @@ Capability-based multi-provider internet search microservice with HTTP API and M
 cp .env.example .env
 # fill API_KEYS, provider keys, PUBLIC_BASE_URL, CADDY_DOCKER_NETWORK
 docker compose up -d --build
-curl -s http://127.0.0.1:18100/health
+curl -s -H "Authorization: Bearer YOUR_API_KEY" http://127.0.0.1:18100/health
 ```
 
 Compose also starts a **private SearXNG** (`ai-multi-search-searxng`, config in `deploy/searxng/`) on the internal network. API uses `SEARXNG_URL=http://searxng:8080` by default; JSON search format is enabled. No host port is published.
@@ -28,15 +28,16 @@ Local debug port defaults to `127.0.0.1:18100` (container still listens on `8000
 
 ## HTTP API
 
-All `/v1/*` require `Authorization: Bearer <key>` when `API_KEYS` is set.
+All routes (including `/health`, `/docs`, `/openapi.json`, `/v1/*`, `/ready`, `/mcp`) require `Authorization: Bearer <key>`. Empty `API_KEYS` is fail-closed (503).
 
 - `POST /v1/search` — `{ "query": "...", "type?": "web_search|person_search|...", "limit": 10, "structured?": true|false|null, "enrich?": false, "enrich_facets?": ["funding", "vendors"], "enrich_context?": "software" }`
 - `POST /v1/scrape` — `{ "url": "https://...", "formats": ["markdown"] }`
 - `POST /v1/linkedin/profile` — forced Scrapingdog Profile API (see below)
 - `GET /v1/capabilities`
 - `GET /v1/usage` — provider counters + OpenRouter cost (all-time and today UTC)
-- `GET /health` (no auth)
-- `GET /ready`
+- `GET /health` (requires Bearer)
+- `GET /ready` (requires Bearer)
+- `GET /docs`, `/redoc`, `/openapi.json` (requires Bearer)
 
 ### Structured response (`structured`)
 
@@ -221,7 +222,7 @@ Through a public reverse proxy:
 ```
 
 Replace `search.example.com` / `YOUR_API_KEY` with your `PUBLIC_BASE_URL` host and a key from `API_KEYS`.  
-HTTP `/v1/*` always checks the bearer key when `API_KEYS` is set; put the same header on MCP if your proxy or future auth middleware requires it.
+Every HTTP path (health, docs, OpenAPI, `/v1/*`, `/ready`, `/mcp`) requires the bearer key; empty `API_KEYS` refuses requests (fail-closed).
 
 ## Reverse proxy checklist
 
@@ -229,7 +230,7 @@ HTTP `/v1/*` always checks the bearer key when `API_KEYS` is set; put the same h
 2. Attach the API container to your proxy Docker network via `CADDY_DOCKER_NETWORK` in `.env`
 3. Add the site block from `docs/caddy-snippet.caddy` (replace `search.example.com`)
 4. Reload the reverse proxy
-5. Verify `https://<your-host>/health`
+5. Verify `curl -H "Authorization: Bearer <key>" https://<your-host>/health`
 
 ## Local tests
 

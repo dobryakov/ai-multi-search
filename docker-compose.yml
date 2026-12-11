@@ -28,7 +28,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health').status==200 else 1)",
+          "import os,sys,urllib.request; k=(os.environ.get('API_KEYS') or '').split(',')[0].strip(); assert k, 'API_KEYS empty'; r=urllib.request.Request('http://127.0.0.1:8000/health', headers={'Authorization':'Bearer '+k}); sys.exit(0 if urllib.request.urlopen(r, timeout=4).status==200 else 1)",
         ]
       interval: 30s
       timeout: 5s

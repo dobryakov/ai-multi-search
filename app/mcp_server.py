@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from urllib.parse import urlparse
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from app.auth.api_keys import AuthError, authenticate_bearer
+from app.config import get_settings
 from app.normalize.schema import (
     ContactEnrichRequest,
     LinkedInProfileRequest,
@@ -31,6 +35,29 @@ def _svc() -> SearchService:
     return _service
 
 
+def _mcp_transport_security() -> TransportSecuritySettings:
+    """Allow localhost plus PUBLIC_BASE_URL host (Caddy terminates TLS)."""
+    hosts = ["127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]", "[::1]:*"]
+    origins = [
+        "http://127.0.0.1:*",
+        "http://localhost:*",
+        "http://[::1]:*",
+    ]
+    public = (get_settings().public_base_url or "").strip()
+    if public:
+        parsed = urlparse(public if "://" in public else f"https://{public}")
+        host = (parsed.hostname or "").strip().lower()
+        if host:
+            hosts.extend([host, f"{host}:*"])
+            scheme = parsed.scheme or "https"
+            origins.extend([f"{scheme}://{host}", f"{scheme}://{host}:*"])
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts,
+        allowed_origins=origins,
+    )
+
+
 def create_mcp() -> FastMCP:
     """Fresh FastMCP instance (session manager can only .run() once per instance)."""
     server = FastMCP(
@@ -41,11 +68,13 @@ def create_mcp() -> FastMCP:
             "Use linkedin_profile when you already have a LinkedIn vanity id or URL and "
             "need the full Scrapingdog Profile JSON (no SERP fallback). "
             "Use contact_enrich to get decision-maker contacts and verified emails "
-            "for a company (by name and/or domain)."
+            "for a company (by name and/or domain). Pass ai_search=true only when "
+            "structured providers are insufficient and an AI web-search fallback is OK."
         ),
         streamable_http_path="/",
         stateless_http=True,
         json_response=True,
+        transport_security=_mcp_transport_security(),
     )
 
     @server.tool()
@@ -187,18 +216,24 @@ def create_mcp() -> FastMCP:
         domain: str | None = None,
         target_role: str | None = None,
         limit: int = 10,
+        ai_search: bool = False,
     ) -> dict[str, Any]:
         """Find decision-maker contacts (+ verified email) for a company.
 
         Provide at least one of name or domain. target_role narrows the people
         (e.g. "Head of Marketing"). Returns contacts[] with full_name, role,
         linkedin_url, email, email_status (valid|catch_all|invalid|unknown),
-        confidence and source_url. Key-gated chain (Apollo → Hunter →
-        Dropcontact); on failure returns ok=false + failure{code,message}.
+        confidence and source_url. Key-gated chain (Firecrawl → Apollo →
+        Hunter → Dropcontact); set ai_search=true to also try Perplexity
+        web-search last. On failure returns ok=false + failure{code,message}.
         """
         resp = await _svc().contact_enrich(
             ContactEnrichRequest(
-                name=name, domain=domain, target_role=target_role, limit=limit
+                name=name,
+                domain=domain,
+                target_role=target_role,
+                limit=limit,
+                ai_search=ai_search,
             ),
             api_key_hint="mcp",
         )
@@ -217,6 +252,50 @@ def create_mcp() -> FastMCP:
     return server
 
 
+def _header_map(scope: Scope) -> dict[str, str]:
+    return {
+        k.decode("latin-1").lower(): v.decode("latin-1")
+        for k, v in (scope.get("headers") or [])
+    }
+
+
+async def _send_json(send: Send, status: int, payload: dict[str, str], *, extra_headers: list[tuple[bytes, bytes]] | None = None) -> None:
+    body = json.dumps(payload).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if extra_headers:
+        headers.extend(extra_headers)
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _RequireApiKey:
+    """Fail-closed Bearer check for the MCP mount."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http":
+            headers = _header_map(scope)
+            try:
+                authenticate_bearer(headers.get("authorization"))
+            except AuthError as exc:
+                extra: list[tuple[bytes, bytes]] = []
+                if exc.status_code == 401:
+                    extra.append((b"www-authenticate", b"Bearer"))
+                await _send_json(
+                    send,
+                    exc.status_code,
+                    {"error": "unauthorized" if exc.status_code == 401 else "misconfigured", "message": exc.detail},
+                    extra_headers=extra,
+                )
+                return
+        await self.app(scope, receive, send)
+
+
 class _RejectBareMcpGet:
     """Reject session-less GET (SSE) so clients do not hang on an empty stream.
 
@@ -229,33 +308,21 @@ class _RejectBareMcpGet:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http" and scope.get("method") == "GET":
-            headers = {
-                k.decode("latin-1").lower(): v.decode("latin-1")
-                for k, v in (scope.get("headers") or [])
-            }
+            headers = _header_map(scope)
             session = headers.get("mcp-session-id") or headers.get("x-mcp-session-id")
             if not session:
-                body = json.dumps(
+                await _send_json(
+                    send,
+                    405,
                     {
                         "error": "mcp_sse_requires_session",
                         "message": (
                             "GET /mcp opens an SSE stream only with an active "
                             "Mcp-Session-Id. Initialize via POST first."
                         ),
-                    }
-                ).encode("utf-8")
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 405,
-                        "headers": [
-                            (b"content-type", b"application/json"),
-                            (b"content-length", str(len(body)).encode("ascii")),
-                            (b"allow", b"POST, DELETE"),
-                        ],
-                    }
+                    },
+                    extra_headers=[(b"allow", b"POST, DELETE")],
                 )
-                await send({"type": "http.response.body", "body": body})
                 return
         await self.app(scope, receive, send)
 
@@ -265,4 +332,4 @@ def mcp_asgi_app(mcp: FastMCP) -> ASGIApp:
     # Initialize session manager via FastMCP helper, then remount routes without lifespan.
     wrapped = mcp.streamable_http_app()
     inner = Starlette(routes=list(wrapped.routes), middleware=list(wrapped.user_middleware))
-    return _RejectBareMcpGet(inner)
+    return _RequireApiKey(_RejectBareMcpGet(inner))
