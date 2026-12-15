@@ -1,9 +1,15 @@
 from __future__ import annotations
 
+import httpx
+
 from app.config import Settings, get_settings
 from app.normalize.schema import ScrapeResult
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
-from app.providers.http_util import get_http_client, is_safe_public_url
+from app.providers.http_util import (
+    get_http_client,
+    is_safe_public_url,
+    report_proxy_failure,
+)
 
 
 class TrafilaturaProvider(BaseProvider):
@@ -22,9 +28,18 @@ class TrafilaturaProvider(BaseProvider):
         if not is_safe_public_url(request.url):
             raise ValueError("URL blocked by SSRF protection")
 
-        async with get_http_client() as client:
-            resp = await client.get(request.url)
-            resp.raise_for_status()
+        async with get_http_client(use_proxy=True) as client:
+            try:
+                resp = await client.get(request.url)
+                resp.raise_for_status()
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                # Transport errors are almost always the proxy; a 407 is the
+                # proxy rejecting us. Quarantine it and let the request fail so
+                # the normal provider failover/cooldown logic takes over.
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if isinstance(exc, httpx.TransportError) or status in (407, 502, 503, 504):
+                    report_proxy_failure(client, reason=type(exc).__name__)
+                raise
             html = resp.text
             if len(html.encode("utf-8", errors="ignore")) > self.settings.scrape_max_bytes:
                 html = html[: self.settings.scrape_max_bytes]
