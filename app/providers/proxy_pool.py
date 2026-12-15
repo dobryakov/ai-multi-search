@@ -48,6 +48,17 @@ class Proxy:
         """Stable key for logs / cooldown — never exposes credentials."""
         return f"{self.host}:{self.port}"
 
+    @property
+    def is_rotating(self) -> bool:
+        """True for a provider-side rotating endpoint (Webshare `-rotate`).
+
+        Such an endpoint already picks a fresh upstream IP per request, so it
+        must never be quarantined: cooling down the single endpoint would just
+        disable proxying wholesale. Detected by the documented `-rotate`
+        username suffix (e.g. ``user-rotate``).
+        """
+        return bool(self.username) and self.username.lower().endswith("-rotate")
+
 
 def parse_proxy_line(raw: str) -> Proxy | None:
     """Parse one proxy line. Returns None for blank/comment/malformed input.
@@ -191,6 +202,11 @@ class ProxyPool:
     # --- COOLDOWN -------------------------------------------------------------
     def mark_failed(self, proxy: Proxy | None, reason: str = "") -> None:
         if proxy is None:
+            return
+        if proxy.is_rotating:
+            # Provider rotates the upstream IP itself; quarantining the single
+            # endpoint would disable proxying entirely. Skip cooldown.
+            logger.debug("proxy %s is rotating; skip cooldown", proxy.masked())
             return
         ttl = max(0, int(self.settings.proxy_cooldown_seconds))
         if ttl <= 0:
