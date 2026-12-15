@@ -45,14 +45,32 @@ services:
       timeout: 3s
       retries: 10
 
+  # Renders SearXNG's runtime settings.yml = committed base + optional proxy
+  # block from the git-ignored secret list. Runs to completion before searxng.
+  searxng-init:
+    image: alpine:3
+    container_name: ai-multi-search-searxng-init
+    command: ["sh", "/gen-settings.sh"]
+    volumes:
+      - ./deploy/searxng/settings.yml:/in/settings.base.yml:ro
+      - ./deploy/searxng/gen-settings.sh:/gen-settings.sh:ro
+      - ./secrets:/secrets:ro
+      - searxng-config:/out
+    networks: [internal]
+    restart: "no"
+
   # Private meta-search (JSON API). Not published to host; only api → searxng.
+  # Loads the generated settings.yml (with any outgoing proxies) from a volume.
   searxng:
     image: docker.io/searxng/searxng:latest
     container_name: ai-multi-search-searxng
     restart: unless-stopped
     networks: [internal]
+    depends_on:
+      searxng-init:
+        condition: service_completed_successfully
     volumes:
-      - ./deploy/searxng:/etc/searxng:rw
+      - searxng-config:/etc/searxng:ro
       - searxng-data:/var/cache/searxng
     environment:
       SEARXNG_BASE_URL: http://searxng:8080/
@@ -77,6 +95,7 @@ services:
 
 volumes:
   searxng-data:
+  searxng-config:
 
 networks:
   internal:

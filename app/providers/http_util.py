@@ -7,15 +7,42 @@ from urllib.parse import urlparse
 import httpx
 
 from app.config import get_settings
+from app.providers.proxy_pool import Proxy, get_proxy_pool
 
 
-def get_http_client() -> httpx.AsyncClient:
+def get_http_client(*, use_proxy: bool = False) -> httpx.AsyncClient:
+    """Create an httpx client.
+
+    use_proxy=True routes this client through one proxy from the pool when the
+    pool is READY. The chosen Proxy is attached as ``client._ams_proxy`` so a
+    caller can report a failure via :func:`report_proxy_failure`. When proxying
+    is off, the pool is empty, or every proxy is cooling down, the client runs
+    directly — proxy support is always fail-open.
+    """
     settings = get_settings()
-    return httpx.AsyncClient(
+    proxy_url: str | None = None
+    chosen: Proxy | None = None
+    if use_proxy:
+        chosen = get_proxy_pool().acquire()
+        if chosen is not None:
+            proxy_url = chosen.url
+
+    client = httpx.AsyncClient(
         timeout=httpx.Timeout(settings.http_timeout_seconds),
         follow_redirects=True,
         headers={"User-Agent": "ai-multi-search/0.1"},
+        proxy=proxy_url,
     )
+    # Stash for failure reporting; never logged/serialized with credentials.
+    client._ams_proxy = chosen  # type: ignore[attr-defined]
+    return client
+
+
+def report_proxy_failure(client: httpx.AsyncClient, reason: str = "") -> None:
+    """Put the proxy backing ``client`` (if any) into cooldown. Safe to always call."""
+    proxy = getattr(client, "_ams_proxy", None)
+    if proxy is not None:
+        get_proxy_pool().mark_failed(proxy, reason=reason)
 
 
 def is_safe_public_url(url: str) -> bool:

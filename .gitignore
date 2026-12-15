@@ -16,3 +16,7 @@ logs/*
 !logs/.gitkeep
 .DS_Store
 data/
+# Secret proxy list — never commit real credentials
+secrets/*
+!secrets/.gitkeep
+!secrets/*.example

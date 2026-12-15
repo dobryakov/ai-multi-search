@@ -109,6 +109,16 @@ class Settings(BaseSettings):
     http_timeout_seconds: float = 30.0
     scrape_max_bytes: int = 2_000_000
 
+    # Outbound proxy pool (direct-fetch scrape providers only, e.g. trafilatura).
+    # Off by default. The list is a secret file (git-ignored), one proxy per
+    # line as host:port:user:pass (Webshare download format) or host:port.
+    # Missing or malformed file => pool stays empty and requests run directly.
+    proxy_enabled: bool = False
+    proxy_list_file: str = "secrets/proxies.txt"
+    # Per-proxy quarantine after a transport/proxy failure (separate from the
+    # provider-level PROVIDER_COOLDOWN_SECONDS).
+    proxy_cooldown_seconds: int = 600
+
     @field_validator("api_keys", mode="before")
     @classmethod
     def _strip_keys(cls, value: object) -> object:
