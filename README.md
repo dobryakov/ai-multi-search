@@ -127,6 +127,49 @@ Upstream `5xx` on paid search endpoints (e.g. Scrapingdog Google HTML 500) also 
 
 Status appears in `GET /v1/capabilities` (`cooldown`, `cooldown_remaining_seconds`, `cooldown_reason`) and in per-request `usage.providers[].outcome = "skipped_cooldown"`.
 
+### Outbound proxies (optional)
+
+An optional proxy pool routes **only the providers that fetch third-party hosts themselves** through rotating proxies. Authenticated SaaS APIs (Brave, Serper, SerpAPI, Tavily, Firecrawl, Scrapingdog, Apollo, Hunter, Dropcontact) and LLM calls are **never** proxied — they manage their own egress, and sending your key from a random proxy IP risks anti-fraud blocks.
+
+Off by default. Enable in `.env`:
+
+```bash
+PROXY_ENABLED=true
+PROXY_LIST_FILE=secrets/proxies.txt     # git-ignored secret
+PROXY_COOLDOWN_SECONDS=600               # per-proxy quarantine; separate from PROVIDER_COOLDOWN_SECONDS
+```
+
+`secrets/proxies.txt` holds one proxy per line (git-ignored — never commit real credentials). Accepted formats:
+
+```
+host:port
+host:port:user:pass            # Webshare "Download list" format
+user:pass@host:port
+http://user:pass@host:port
+```
+
+Blank lines and `#` comments are ignored. **Fail-open:** a missing/unreadable file, malformed lines, or an exhausted pool never crash anything — requests just run with direct egress.
+
+**How each scrape path is proxied** (three different cases):
+
+| Provider | Who fetches the target | Mechanism |
+|---|---|---|
+| `trafilatura` | this process, directly | picks a proxy from the pool per request (round-robin + per-proxy cooldown) |
+| `crawl4ai` | the separate crawl4ai service | the chosen proxy is injected into the crawl request payload (our hop to crawl4ai is not proxied) |
+| SearXNG | the separate SearXNG service | a one-shot init container renders `outgoing.proxies` into its `settings.yml` from the same secret file |
+
+The pool is a small state machine — `LOAD` (lazy, once) → `READY`/`EMPTY`/`DISABLED`, `acquire()` rotates round-robin, `mark_failed()` quarantines a dead proxy for `PROXY_COOLDOWN_SECONDS`, and it re-enters rotation once the TTL lapses.
+
+**Rotating endpoint.** For a Webshare rotating backbone (username suffixed with `-rotate`), use a single line — Webshare then picks a fresh IP from your plan per request:
+
+```
+p.webshare.io:80:USERNAME-rotate:PASSWORD
+```
+
+For a rotating endpoint, per-proxy cooldown is **skipped automatically** (quarantining the one endpoint would just fall back to direct), so you do not need to touch `PROXY_COOLDOWN_SECONDS`.
+
+> Note on free/datacenter proxies: datacenter IPs get CAPTCHA'd fast against Google/Bing (so they're weak for the SearXNG → engine path, fine for scraping specific sites), and Webshare's free tier (10 IPs, 1 GB/mo) can only rotate among those IPs — it can't auto-replace them with fresh ones (that refresh is a paid add-on).
+
 ### Scrapingdog Google (last resort)
 
 `scrapingdog_google` (`/google`) is registered only as the **last** `web_search` provider.  

@@ -9,7 +9,7 @@ from app.providers.proxy_pool import PoolState, ProxyPool, parse_proxy_line
 
 
 def _settings(**over) -> Settings:
-    base = dict(proxy_enabled=True, proxy_cooldown_seconds=600)
+    base = {"proxy_enabled": True, "proxy_cooldown_seconds": 600}
     base.update(over)
     return Settings(**base)
 
@@ -128,4 +128,22 @@ def test_zero_cooldown_never_quarantines(tmp_path):
 def test_mark_failed_none_is_noop(tmp_path):
     pool = _pool_with(tmp_path, ["1.1.1.1:1"])
     pool.mark_failed(None)  # must not raise
+    assert pool.status()["in_cooldown"] == 0
+
+
+# --- rotating endpoint: cooldown auto-disabled ----------------------------
+
+def test_rotating_detected_by_suffix():
+    assert parse_proxy_line("p.webshare.io:80:user-rotate:pw").is_rotating is True
+    assert parse_proxy_line("p.webshare.io:80:USER-ROTATE:pw").is_rotating is True
+    assert parse_proxy_line("1.1.1.1:80:user:pw").is_rotating is False
+    assert parse_proxy_line("1.1.1.1:80").is_rotating is False
+
+
+def test_rotating_endpoint_never_cools_down(tmp_path):
+    pool = _pool_with(tmp_path, ["p.webshare.io:80:user-rotate:pw"])
+    p = pool.acquire()
+    pool.mark_failed(p, reason="boom")
+    # Still served immediately — no quarantine for a rotating endpoint.
+    assert pool.acquire() is not None
     assert pool.status()["in_cooldown"] == 0
