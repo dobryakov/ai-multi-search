@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import httpx
@@ -10,9 +11,21 @@ from app.enrich.contact_normalize import (
     normalize_apollo_email_status,
 )
 from app.normalize.schema import Contact
+from app.providers.apollo_keys import (
+    ApolloKeyPool,
+    apollo_key_cooldown_name,
+    apollo_key_id,
+)
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
+from app.providers.cooldown import (
+    ProviderCooldownout,
+    cooldown_reason_from_error,
+    get_provider_cooldown,
+)
 from app.providers.errors import ProviderEndpointError
 from app.providers.http_util import get_http_client
+
+logger = logging.getLogger(__name__)
 
 _BASE = "https://api.apollo.io/api/v1"
 
@@ -35,6 +48,8 @@ class ApolloContactProvider(BaseProvider):
          ``email_status`` for the matched people.
 
     Primary provider: returns role AND email verification state in one chain.
+    Supports ordered multi-key failover (``APOLLO_API_KEYS``) with per-key
+    cooldown on 401/402/429.
     """
 
     name = "apollo"
@@ -42,15 +57,22 @@ class ApolloContactProvider(BaseProvider):
     priority = 10
     cost = 60
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        cooldown: ProviderCooldownout | None = None,
+    ) -> None:
         self.settings = settings or get_settings()
+        self.cooldown = cooldown or get_provider_cooldown()
+        self.pool = ApolloKeyPool(self.settings, self.cooldown)
 
     def available(self) -> bool:
-        return bool(self.settings.apollo_api_key.strip())
+        return bool(self.pool.keys())
 
-    def _headers(self) -> dict[str, str]:
+    @staticmethod
+    def _headers(key: str) -> dict[str, str]:
         return {
-            "X-Api-Key": self.settings.apollo_api_key.strip(),
+            "X-Api-Key": key.strip(),
             "Content-Type": "application/json",
             "Cache-Control": "no-cache",
         }
@@ -62,49 +84,123 @@ class ApolloContactProvider(BaseProvider):
         target_role = (extra.get("target_role") or "").strip()
         limit = max(1, int(extra.get("limit") or request.limit or 10))
 
+        keys = self.pool.keys()
+        if not keys:
+            raise ProviderEndpointError(
+                "apollo unavailable: no API keys configured",
+                endpoint="mixed_people/search",
+            )
+
+        last_cooldown_exc: BaseException | None = None
+        last_plan_exc: ProviderEndpointError | None = None
+        tried = 0
+        people: list[dict[str, Any]] = []
+        matched: list[dict[str, Any]] = []
         endpoint_attempts: list[dict[str, Any]] = []
-        try:
-            async with get_http_client() as client:
-                if not domain and name:
-                    domain = await self._resolve_domain(
-                        client, name, endpoint_attempts
+        resolved_domain = domain
+        used_key_id: str | None = None
+
+        async with get_http_client() as client:
+            for key in keys:
+                kid = apollo_key_id(key)
+                if await self.cooldown.is_active(apollo_key_cooldown_name(key)):
+                    logger.info("Apollo skip cooling key_id=%s", kid)
+                    continue
+
+                tried += 1
+                attempts: list[dict[str, Any]] = []
+                try:
+                    run_domain = domain
+                    if not run_domain and name:
+                        run_domain = await self._resolve_domain(
+                            client, key, name, attempts
+                        )
+
+                    people, _raw_search = await self._people_search(
+                        client,
+                        key,
+                        domain=run_domain,
+                        name=name,
+                        target_role=target_role,
+                        limit=limit,
+                    )
+                    attempts.append(
+                        {"endpoint": "mixed_people/search", "people": len(people)}
                     )
 
-                people, raw_search = await self._people_search(
-                    client,
-                    domain=domain,
-                    name=name,
-                    target_role=target_role,
-                    limit=limit,
-                )
-                endpoint_attempts.append(
-                    {"endpoint": "mixed_people/search", "people": len(people)}
-                )
-
-                matched = await self._reveal_emails(client, people, endpoint_attempts)
-        except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code
-            # 403 on these endpoints means the Apollo plan excludes them (Free
-            # plan). Surface a clean, actionable skip; let the chain continue.
-            # 401/402/429 re-raise so the normal cooldown logic engages.
-            if status_code == 403:
-                endpoint = str(exc.request.url).rsplit("/api/v1/", 1)[-1]
+                    matched = await self._reveal_emails(
+                        client, key, people, attempts
+                    )
+                    endpoint_attempts = attempts
+                    resolved_domain = run_domain
+                    used_key_id = kid
+                    break
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    # 403: plan excludes the endpoint. Cool this key and try the
+                    # next (another key may be on a paid plan).
+                    if status_code == 403:
+                        endpoint = str(exc.request.url).rsplit("/api/v1/", 1)[-1]
+                        await self.pool.mark_cooldown(key, "http_403")
+                        last_plan_exc = ProviderEndpointError(
+                            "apollo endpoint not available on current plan "
+                            f"(HTTP 403 on {endpoint}); any paid Apollo plan "
+                            "includes full API access",
+                            endpoint=endpoint,
+                            endpoint_attempts=[
+                                {
+                                    "endpoint": endpoint,
+                                    "status_code": 403,
+                                    "reason": "plan_gated",
+                                    "apollo_key_id": kid,
+                                }
+                            ],
+                        )
+                        logger.warning(
+                            "Apollo key plan-gated key_id=%s endpoint=%s",
+                            kid,
+                            endpoint,
+                        )
+                        continue
+                    reason = cooldown_reason_from_error(exc)
+                    if reason:
+                        await self.pool.mark_cooldown(key, reason)
+                        last_cooldown_exc = exc
+                        logger.warning(
+                            "Apollo key cooldown-class failure key_id=%s: %s",
+                            kid,
+                            exc,
+                        )
+                        continue
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    reason = cooldown_reason_from_error(exc)
+                    if reason:
+                        await self.pool.mark_cooldown(key, reason)
+                        last_cooldown_exc = exc
+                        logger.warning(
+                            "Apollo key cooldown-class failure key_id=%s: %s",
+                            kid,
+                            exc,
+                        )
+                        continue
+                    raise
+            else:
+                if last_cooldown_exc is not None:
+                    raise last_cooldown_exc
+                if last_plan_exc is not None:
+                    raise last_plan_exc
+                if tried == 0:
+                    raise ProviderEndpointError(
+                        "apollo unavailable: all API keys cooling down",
+                        endpoint="mixed_people/search",
+                    )
                 raise ProviderEndpointError(
-                    "apollo endpoint not available on current plan "
-                    f"(HTTP 403 on {endpoint}); any paid Apollo plan includes "
-                    "full API access",
-                    endpoint=endpoint,
-                    endpoint_attempts=[
-                        {
-                            "endpoint": endpoint,
-                            "status_code": 403,
-                            "reason": "plan_gated",
-                        }
-                    ],
-                ) from exc
-            raise
+                    "apollo unavailable: no usable API keys",
+                    endpoint="mixed_people/search",
+                )
 
-        contacts = self._to_contacts(matched or people, domain=domain)
+        contacts = self._to_contacts(matched or people, domain=resolved_domain)
         with_email = sum(1 for c in contacts if c.email)
         cost_usd = round(
             self.settings.apollo_cost_per_contact_usd * with_email, 6
@@ -115,19 +211,24 @@ class ApolloContactProvider(BaseProvider):
                 "provider": self.name,
                 "contacts": [c.model_dump() for c in contacts],
                 "cost_usd": cost_usd,
-                "resolved_domain": domain,
+                "resolved_domain": resolved_domain,
                 "endpoint": "mixed_people/search",
                 "endpoint_attempts": endpoint_attempts,
                 "credits_hint": {"people": len(people), "emails_revealed": with_email},
+                "apollo_key_id": used_key_id,
             },
         )
 
     async def _resolve_domain(
-        self, client: Any, name: str, attempts: list[dict[str, Any]]
+        self,
+        client: Any,
+        key: str,
+        name: str,
+        attempts: list[dict[str, Any]],
     ) -> str:
         resp = await client.post(
             f"{_BASE}/mixed_companies/search",
-            headers=self._headers(),
+            headers=self._headers(key),
             json={"q_organization_name": name, "page": 1, "per_page": 1},
         )
         resp.raise_for_status()
@@ -148,6 +249,7 @@ class ApolloContactProvider(BaseProvider):
     async def _people_search(
         self,
         client: Any,
+        key: str,
         *,
         domain: str,
         name: str,
@@ -162,7 +264,9 @@ class ApolloContactProvider(BaseProvider):
         if target_role:
             body["person_titles"] = [target_role]
         resp = await client.post(
-            f"{_BASE}/mixed_people/search", headers=self._headers(), json=body
+            f"{_BASE}/mixed_people/search",
+            headers=self._headers(key),
+            json=body,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -172,6 +276,7 @@ class ApolloContactProvider(BaseProvider):
     async def _reveal_emails(
         self,
         client: Any,
+        key: str,
         people: list[dict[str, Any]],
         attempts: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
@@ -181,7 +286,7 @@ class ApolloContactProvider(BaseProvider):
             return people
         resp = await client.post(
             f"{_BASE}/people/bulk_match",
-            headers=self._headers(),
+            headers=self._headers(key),
             json={"details": [{"id": i} for i in ids], "reveal_personal_emails": False},
         )
         resp.raise_for_status()

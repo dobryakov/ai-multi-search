@@ -1,9 +1,24 @@
 from __future__ import annotations
 
+import logging
+
 from app.config import Settings, get_settings
 from app.normalize.schema import SearchResultItem
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
+from app.providers.cooldown import (
+    ProviderCooldownout,
+    cooldown_reason_from_error,
+    get_provider_cooldown,
+)
+from app.providers.errors import ProviderEndpointError
 from app.providers.http_util import get_http_client
+from app.providers.serper_keys import (
+    SerperKeyPool,
+    serper_key_cooldown_name,
+    serper_key_id,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class SerperProvider(BaseProvider):
@@ -12,14 +27,26 @@ class SerperProvider(BaseProvider):
     priority = 30
     cost = 25
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        cooldown: ProviderCooldownout | None = None,
+    ) -> None:
         self.settings = settings or get_settings()
+        self.cooldown = cooldown or get_provider_cooldown()
+        self.pool = SerperKeyPool(self.settings, self.cooldown)
 
     def available(self) -> bool:
-        return bool(self.settings.resolved_serper_key())
+        return bool(self.pool.keys())
 
     async def run(self, request: ProviderRequest) -> ProviderResponse:
-        key = self.settings.resolved_serper_key()
+        keys = self.pool.keys()
+        if not keys:
+            raise ProviderEndpointError(
+                "serper unavailable: no API keys configured",
+                endpoint="/search",
+            )
+
         payload: dict[str, object] = {
             "q": request.query,
             "num": request.limit,
@@ -28,14 +55,56 @@ class SerperProvider(BaseProvider):
             payload["gl"] = request.country
         if request.language:
             payload["hl"] = request.language
+
+        last_cooldown_exc: BaseException | None = None
+        tried = 0
+        data: dict | None = None
+
         async with get_http_client() as client:
-            resp = await client.post(
-                "https://google.serper.dev/search",
-                headers={"X-API-KEY": key, "Content-Type": "application/json"},
-                json=payload,
+            for key in keys:
+                kid = serper_key_id(key)
+                if await self.cooldown.is_active(serper_key_cooldown_name(key)):
+                    logger.info("Serper skip cooling key_id=%s", kid)
+                    continue
+
+                tried += 1
+                try:
+                    resp = await client.post(
+                        "https://google.serper.dev/search",
+                        headers={"X-API-KEY": key, "Content-Type": "application/json"},
+                        json=payload,
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+                    if not isinstance(body, dict):
+                        body = {"data": body}
+                    data = {**body, "serper_key_id": kid}
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    reason = cooldown_reason_from_error(exc)
+                    if reason:
+                        await self.pool.mark_cooldown(key, reason)
+                        last_cooldown_exc = exc
+                        logger.warning(
+                            "Serper key cooldown-class failure key_id=%s: %s",
+                            kid,
+                            exc,
+                        )
+                        continue
+                    raise
+
+        if data is None:
+            if last_cooldown_exc is not None:
+                raise last_cooldown_exc
+            if tried == 0:
+                raise ProviderEndpointError(
+                    "serper unavailable: all API keys cooling down",
+                    endpoint="/search",
+                )
+            raise ProviderEndpointError(
+                "serper unavailable: no usable API keys",
+                endpoint="/search",
             )
-            resp.raise_for_status()
-            data = resp.json()
 
         results: list[SearchResultItem] = []
         kg = data.get("knowledgeGraph") or {}

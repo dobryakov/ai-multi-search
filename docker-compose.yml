@@ -17,6 +17,7 @@ services:
       - "127.0.0.1:18100:8000"
     volumes:
       - ./logs:/app/logs
+      - ./secrets:/app/secrets:ro
     restart: unless-stopped
     networks: [internal, caddy]
     logging:

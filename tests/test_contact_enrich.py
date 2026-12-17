@@ -226,8 +226,13 @@ async def test_hunter_role_filter_token_match():
 
 
 def test_provider_availability_gated_by_key():
-    assert ApolloContactProvider(Settings(apollo_api_key="")).available() is False
+    assert ApolloContactProvider(
+        Settings(apollo_api_key="", apollo_api_keys="")
+    ).available() is False
     assert ApolloContactProvider(Settings(apollo_api_key="k")).available() is True
+    assert ApolloContactProvider(
+        Settings(apollo_api_key="", apollo_api_keys="k1,k2")
+    ).available() is True
     assert HunterContactProvider(Settings(hunter_api_key="k")).available() is True
 
 
@@ -237,6 +242,7 @@ def test_provider_availability_gated_by_key():
 def _service_no_keys() -> SearchService:
     settings = Settings(
         apollo_api_key="",
+        apollo_api_keys="",
         hunter_api_key="",
         dropcontact_api_key="",
         openrouter_api_key="",
@@ -709,6 +715,7 @@ async def test_perplexity_parses_openrouter_json_and_caps_confidence():
 async def test_contact_enrich_ai_search_off_skips_perplexity():
     settings = Settings(
         apollo_api_key="",
+        apollo_api_keys="",
         hunter_api_key="",
         openrouter_api_key="sk-or",
         firecrawl_api_key="",
@@ -816,6 +823,7 @@ async def test_contact_enrich_perplexity_402_goes_cooldown():
 
     settings = Settings(
         apollo_api_key="",
+        apollo_api_keys="",
         hunter_api_key="",
         openrouter_api_key="sk-or",
         firecrawl_api_key="",

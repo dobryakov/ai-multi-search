@@ -886,7 +886,7 @@ class SearchService:
                         code="no_providers",
                         message=(
                             "contact_enrich failed: no provider configured "
-                            "(set APOLLO_API_KEY / HUNTER_API_KEY)"
+                            "(set APOLLO_API_KEY[S] / HUNTER_API_KEY)"
                         ),
                         reasons=[],
                     )

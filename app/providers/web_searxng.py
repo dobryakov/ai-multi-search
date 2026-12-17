@@ -25,6 +25,9 @@ class SearxngProvider(BaseProvider):
             "format": "json",
             "pageno": 1,
         }
+        engines = self.settings.searxng_engines.strip()
+        if engines:
+            params["engines"] = engines
         if request.language:
             params["language"] = request.language
         async with get_http_client() as client:
@@ -39,6 +42,7 @@ class SearxngProvider(BaseProvider):
                     url=item.get("url") or "",
                     snippet=item.get("content") or item.get("snippet") or "",
                     source=self.name,
+                    extra={"engine": item.get("engine"), "engines": item.get("engines")},
                 )
             )
         return ProviderResponse(results=results, raw=data if isinstance(data, dict) else {})

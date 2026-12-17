@@ -47,8 +47,15 @@ class Settings(BaseSettings):
 
     # Provider keys / URLs
     searxng_url: str = ""
+    # Comma-separated SearXNG engine names passed as ?engines=…
+    # Engines that work through datacenter proxy egress (Google/DDG/Brave CAPTCHA).
+    searxng_engines: str = "bing,yahoo,yandex"
     brave_api_key: str = ""
     serper_api_key: str = ""
+    # Optional comma-separated Serper key pool (ordered failover).
+    # When set, replaces the single-key list; otherwise [serper_api_key]
+    # (or legacy SERPER_DEV_API_KEY).
+    serper_api_keys: str = ""
     serpapi_api_key: str = ""
     tavily_api_key: str = ""
     firecrawl_api_key: str = ""
@@ -64,6 +71,9 @@ class Settings(BaseSettings):
 
     # Contact enrichment providers (contact_enrich capability).
     apollo_api_key: str = ""
+    # Optional comma-separated Apollo key pool (ordered failover).
+    # When set, replaces the single-key list; otherwise [apollo_api_key].
+    apollo_api_keys: str = ""
     hunter_api_key: str = ""
     dropcontact_api_key: str = ""
     # Firecrawl Alexandria contact path (anymailfinder decision-maker + verify),
@@ -99,6 +109,27 @@ class Settings(BaseSettings):
             return out
         single = self.firecrawl_api_key.strip()
         return [single] if single else []
+
+    def resolved_apollo_keys(self) -> list[str]:
+        """Ordered unique Apollo API keys (pool or single APOLLO_API_KEY)."""
+        raw = self.apollo_api_keys.strip()
+        if raw:
+            out: list[str] = []
+            seen: set[str] = set()
+            for part in raw.split(","):
+                key = part.strip()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                out.append(key)
+            return out
+        single = self.apollo_api_key.strip()
+        return [single] if single else []
+
+    def resolved_apollo_key(self) -> str:
+        """First Apollo key (pool or APOLLO_API_KEY)."""
+        keys = self.resolved_apollo_keys()
+        return keys[0] if keys else ""
 
     def resolved_firecrawl_contact_key(self) -> str:
         if self.firecrawl_contact_api_key.strip():
@@ -147,11 +178,29 @@ class Settings(BaseSettings):
             return base + "/decisions"
         return base + "/alpha/decisions"
 
+    def resolved_serper_keys(self) -> list[str]:
+        """Ordered unique Serper API keys (pool or single SERPER_API_KEY)."""
+        raw = self.serper_api_keys.strip()
+        if raw:
+            out: list[str] = []
+            seen: set[str] = set()
+            for part in raw.split(","):
+                key = part.strip()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                out.append(key)
+            return out
+        single = self.serper_api_key.strip()
+        if single:
+            return [single]
+        legacy = os.getenv("SERPER_DEV_API_KEY", "").strip()
+        return [legacy] if legacy else []
+
     def resolved_serper_key(self) -> str:
-        """Prefer SERPER_API_KEY; accept legacy SERPER_DEV_API_KEY via env alias."""
-        if self.serper_api_key:
-            return self.serper_api_key
-        return os.getenv("SERPER_DEV_API_KEY", "").strip()
+        """First Serper key (pool or SERPER_API_KEY / legacy SERPER_DEV_API_KEY)."""
+        keys = self.resolved_serper_keys()
+        return keys[0] if keys else ""
 
 
 @lru_cache
