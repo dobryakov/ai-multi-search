@@ -319,6 +319,7 @@ class SearchService:
             "language": req.language,
             "country": req.country,
             "scrape": req.scrape,
+            "exclude_scrapingdog": req.exclude_scrapingdog,
             "formats": req.formats,
             "type": req.type,
             "structured": do_structure,
@@ -414,6 +415,7 @@ class SearchService:
                     limit=req.limit,
                     language=req.language,
                     country=req.country,
+                    extra={"exclude_scrapingdog": req.exclude_scrapingdog},
                 )
                 primary_capability = "web_search" if do_enrich else capability
                 raw, used, chain, attempts = await self.manager.execute(
@@ -440,6 +442,7 @@ class SearchService:
                         country=req.country,
                         facet_allowlist=enrich_facets,
                         context=req.enrich_context or "",
+                        exclude_scrapingdog=req.exclude_scrapingdog,
                     )
                     response.results = enrich_out["results"]
                     response.meta["enrich"] = True
@@ -1065,6 +1068,7 @@ class SearchService:
         country: str | None,
         facet_allowlist: list[str] | None = None,
         context: str = "",
+        exclude_scrapingdog: bool = False,
     ) -> dict[str, Any]:
         """Sequential engage-research facet SERPs with a short delay (soft-fail per facet)."""
         name = company_name_for_facets(company_query)
@@ -1145,6 +1149,7 @@ class SearchService:
             limit=req.limit,
             language=req.language,
             country=req.country,
+            extra={"exclude_scrapingdog": req.exclude_scrapingdog},
         )
         raw, used, chain, attempts = await self.manager.execute("web_search", provider_req)
         scrape_results: list[ScrapeResult] = []

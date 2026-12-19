@@ -3,9 +3,11 @@ from __future__ import annotations
 import pytest
 
 from app.capabilities.registry import CapabilityRegistry
+from app.config import Settings
 from app.normalize.schema import SearchResultItem
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
-from app.providers.manager import ProviderManager, dedupe_results
+from app.providers.manager import ProviderManager, build_default_providers, dedupe_results
+from app.providers.web_scrapingdog_google import ScrapingdogGoogleProvider
 
 
 class FailProvider(BaseProvider):
@@ -142,7 +144,7 @@ class _GoogleLast(BaseProvider):
 
 
 @pytest.mark.asyncio
-async def test_scrapingdog_company_deferred_before_google():
+async def test_scrapingdog_company_deferred_after_cheap_web():
     registry = CapabilityRegistry(
         [_ScrapingdogCompany(), _CompanyCheap(), _WebCheap(), _GoogleLast()]
     )
@@ -153,4 +155,47 @@ async def test_scrapingdog_company_deferred_before_google():
     )
     assert used == "scrapingdog_company"
     assert chain == ["serper_company", "searxng", "scrapingdog_company"]
+    assert "scrapingdog_google" not in chain
     assert response.results[0].source == "scrapingdog_company"
+
+
+class ScrapingdogFallbackProvider(OkProvider):
+    name = "scrapingdog_google"
+    priority = 100
+
+
+@pytest.mark.asyncio
+async def test_scrapingdog_google_never_runs_even_when_other_providers_fail():
+    registry = CapabilityRegistry([FailProvider(), ScrapingdogFallbackProvider()])
+    manager = ProviderManager(registry)
+    response, used, chain, attempts = await manager.execute(
+        "web_search",
+        ProviderRequest(query="CEO Acme"),
+    )
+    assert used is None
+    assert response.results == []
+    assert chain == ["fail"]
+    assert "scrapingdog_google" not in chain
+    assert all(a["provider"] != "scrapingdog_google" for a in attempts)
+
+
+@pytest.mark.asyncio
+async def test_exclude_scrapingdog_skips_fallback_even_when_first_provider_fails():
+    registry = CapabilityRegistry([FailProvider(), ScrapingdogFallbackProvider()])
+    manager = ProviderManager(registry)
+    response, used, chain, attempts = await manager.execute(
+        "person_search",
+        ProviderRequest(query="CEO Acme", extra={"exclude_scrapingdog": True}),
+    )
+    assert used is None
+    assert response.results == []
+    assert "scrapingdog_google" not in chain
+    assert all(a["provider"] != "scrapingdog_google" for a in attempts)
+
+
+def test_default_providers_omit_scrapingdog_google():
+    names = [p.name for p in build_default_providers(Settings(scrapingdog_api_key="x"))]
+    assert "scrapingdog_google" not in names
+    assert "scrapingdog_people" in names
+    assert "scrapingdog_company" in names
+    assert ScrapingdogGoogleProvider(Settings(scrapingdog_api_key="x")).available() is False

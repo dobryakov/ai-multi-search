@@ -23,6 +23,7 @@ class SearchRequest(BaseModel):
     language: str | None = None
     country: str | None = None
     scrape: bool = False
+    exclude_scrapingdog: bool = False
     formats: list[str] = Field(default_factory=lambda: ["markdown"])
     # None = auto (on for person_search/company_search). True/False force.
     structured: bool | None = None

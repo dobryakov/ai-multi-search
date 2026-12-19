@@ -185,7 +185,7 @@ class ScrapingdogCompanyProvider(BaseProvider):
     Docs: ``GET /profile/?type=company&id=<linkedin_universal_name>``.
     Needs a LinkedIn slug (``amazon``) or company URL — not free-text like
     ``ГК MILLHOUSE``. Expensive (~50 credits); deferred to near end of chain
-    (after cheaper company/web providers, before scrapingdog_google).
+    (after cheaper company/web providers).
     """
 
     name = "scrapingdog_company"

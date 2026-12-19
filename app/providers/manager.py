@@ -28,7 +28,6 @@ from app.providers.web_firecrawl import (
     FirecrawlScrapeProvider,
     FirecrawlSearchProvider,
 )
-from app.providers.web_scrapingdog_google import ScrapingdogGoogleProvider
 from app.providers.web_searxng import SearxngProvider
 from app.providers.web_serpapi import SerpApiCompanyProvider, SerpApiPersonProvider, SerpApiProvider
 from app.providers.web_serper import SerperCompanyProvider, SerperPersonProvider, SerperProvider
@@ -68,8 +67,10 @@ class ProviderManager:
         request: ProviderRequest,
     ) -> tuple[ProviderResponse, str | None, list[str], list[dict[str, Any]]]:
         providers = self.registry.providers_for(capability, only_available=True)
+        # Scrapingdog /google is forbidden: never call it, even if a registry still lists it.
+        providers = [p for p in providers if p.name != "scrapingdog_google"]
         # Expensive Scrapingdog company Profile API (~50 credits): keep after cheaper
-        # specialized + web_search, still before absolute-last scrapingdog_google.
+        # specialized + web_search.
         deferred_company = [p for p in providers if p.name == "scrapingdog_company"]
         providers = [p for p in providers if p.name != "scrapingdog_company"]
         # Scrapingdog has no people-by-name API. Name queries → SERP chain with
@@ -90,22 +91,20 @@ class ProviderManager:
                 extra=extra,
             )
         # For person/company: after specialized providers, continue into cheaper web_search
-        # providers and only then last-resort scrapingdog_google.
+        # providers. scrapingdog_google stays out of this hop.
         if capability in {"person_search", "company_search"}:
             seen = {p.name for p in providers}
             for provider in self.registry.providers_for("web_search", only_available=True):
+                if provider.name == "scrapingdog_google":
+                    continue
                 if provider.name not in seen:
                     providers.append(provider)
                     seen.add(provider.name)
         if deferred_company:
-            google_idx = next(
-                (i for i, p in enumerate(providers) if p.name == "scrapingdog_google"),
-                None,
-            )
-            if google_idx is None:
-                providers.extend(deferred_company)
-            else:
-                providers[google_idx:google_idx] = deferred_company
+            providers.extend(deferred_company)
+
+        if request.extra.get("exclude_scrapingdog"):
+            providers = [p for p in providers if not p.name.startswith("scrapingdog_")]
 
         chain: list[str] = []
         attempts: list[dict[str, Any]] = []
@@ -233,8 +232,7 @@ def build_default_providers(settings: Settings | None = None) -> list[BaseProvid
         SerpApiProvider(settings),
         TavilyProvider(settings),
         FirecrawlSearchProvider(settings),
-        # Absolute last resort for web_search (expensive).
-        ScrapingdogGoogleProvider(settings),
+        # scrapingdog_google (/google) is forbidden and not registered.
         # Profile-by-id only (expensive 50–100 credits); skips without LinkedIn id.
         ScrapingdogPeopleProvider(settings),
         SerperPersonProvider(settings),
