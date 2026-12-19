@@ -121,7 +121,7 @@ Each search/scrape/MCP tool response includes a top-level `usage` block for **th
 
 ### Provider cooldown
 
-After provider-API `401/402/429` (or quota/auth-like error text), a provider is skipped for `PROVIDER_COOLDOWN_SECONDS` (default 900). **`403` is not a cooldown** — for scrapers like Trafilatura that is usually the *target page*, not provider auth.
+After provider-API `401/402/429` (or quota/auth-like error text), a provider is skipped for `PROVIDER_COOLDOWN_SECONDS` (default 900). **`403` is not a cooldown** — for scrapers like Trafilatura that is usually the *target page*, not provider auth. A bare **`400` is not a cooldown** either. HTTP `400` whose body looks like quota exhaustion (Serper: `Not enough credits`) cools that API key and the pool tries the next key.
 
 Upstream `5xx` on paid search endpoints also cools that provider so every `person_search` does not keep hitting a dead hop.
 

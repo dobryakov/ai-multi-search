@@ -45,6 +45,39 @@ def test_cooldown_reason_quota_text():
     assert cooldown_reason_from_error(RuntimeError("random timeout")) is None
 
 
+def test_cooldown_reason_400_quota_body():
+    req = httpx.Request("POST", "https://google.serper.dev/search")
+    resp = httpx.Response(
+        400,
+        request=req,
+        text='{"message":"Not enough credits","statusCode":400}',
+    )
+    exc = httpx.HTTPStatusError(
+        "Client error '400 Bad Request' for url 'https://google.serper.dev/search'",
+        request=req,
+        response=resp,
+    )
+    assert cooldown_reason_from_error(exc) == "quota_or_auth_message"
+
+
+def test_cooldown_reason_400_bad_request_is_not_cooldown():
+    req = httpx.Request("POST", "https://google.serper.dev/search")
+    resp = httpx.Response(400, request=req, text='{"message":"Bad request"}')
+    exc = httpx.HTTPStatusError(
+        "Client error '400 Bad Request' for url 'https://google.serper.dev/search'",
+        request=req,
+        response=resp,
+    )
+    assert cooldown_reason_from_error(exc) is None
+
+
+def test_cooldown_ignores_403_even_with_quota_words():
+    req = httpx.Request("GET", "https://example.com/paywall")
+    resp = httpx.Response(403, request=req, text="subscription required")
+    exc = httpx.HTTPStatusError("Forbidden", request=req, response=resp)
+    assert cooldown_reason_from_error(exc) is None
+
+
 class BoomProvider(BaseProvider):
     name = "boom"
     capability = "web_search"

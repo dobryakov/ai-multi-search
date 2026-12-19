@@ -25,12 +25,30 @@ QUOTA_HINTS = re.compile(
 )
 
 
+def _http_error_text(exc: httpx.HTTPStatusError) -> str:
+    parts = [str(exc)]
+    response = exc.response
+    if response is not None:
+        try:
+            body = response.text or ""
+        except Exception:  # noqa: BLE001
+            body = ""
+        if body:
+            parts.append(body)
+    return "\n".join(parts)
+
+
 def cooldown_reason_from_error(exc: BaseException) -> str | None:
     """Return reason string if this error should trigger provider cooldown."""
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         if status in COOLDOWN_STATUSES:
             return f"http_{status}"
+        # Serper reports exhausted credits as HTTP 400 + "Not enough credits".
+        # Bare 400 (bad request) stays a non-cooldown error; 403 stays ignored
+        # so scrape target pages cannot disable Trafilatura.
+        if status == 400 and QUOTA_HINTS.search(_http_error_text(exc)):
+            return "quota_or_auth_message"
         return None
 
     # Paid/search API returned 5xx (e.g. Scrapingdog Google HTML 500).
