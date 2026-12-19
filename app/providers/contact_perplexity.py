@@ -31,6 +31,8 @@ if unsure or nothing found, return an empty list. Never invent a name, \
 role, LinkedIn URL, or email.
 Return email ONLY when you found a public address you are confident about; \
 otherwise null. Never guess emails from name patterns.
+When person_name is provided, prioritize that exact person and never assign \
+another person's email to them.
 Return STRICT JSON only (no markdown):
 {"contacts":[{"full_name":str,"role":str,"linkedin_url":str|null,\
 "email":str|null,"confidence":float}]}
@@ -65,12 +67,14 @@ class PerplexityContactProvider(BaseProvider):
         name = (request.query or extra.get("name") or "").strip()
         domain = apex_domain(extra.get("domain"))
         target_role = (extra.get("target_role") or "").strip()
+        person_name = (extra.get("person_name") or "").strip()
         limit = max(1, int(extra.get("limit") or request.limit or 10))
 
         user_payload = {
             "company_name": name or None,
             "domain": domain or None,
             "target_role": target_role or None,
+            "person_name": person_name or None,
             "limit": limit,
         }
         model = self.settings.perplexity_contact_model.strip()

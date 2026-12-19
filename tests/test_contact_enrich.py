@@ -14,14 +14,25 @@ from app.enrich.contact_normalize import (
     normalize_hunter_status,
     role_to_decision_categories,
 )
-from app.normalize.schema import ContactEnrichRequest
+from app.normalize.schema import Contact, ContactEnrichRequest
 from app.providers.base import ProviderRequest, ProviderResponse
 from app.providers.contact_apollo import ApolloContactProvider
 from app.providers.contact_firecrawl import FirecrawlContactProvider
 from app.providers.contact_hunter import HunterContactProvider
 from app.providers.contact_perplexity import PerplexityContactProvider
 from app.providers.errors import ProviderEndpointError
-from app.services.search import SearchService
+from app.services.search import SearchService, _sendable_goal_met
+
+
+def test_sendable_goal_rejects_blocked_and_wrong_person():
+    contacts = [
+        Contact(full_name="Jane Doe", email="privacy@acme.com", email_status="valid"),
+        Contact(full_name="John Smith", email="john@acme.com", email_status="valid"),
+    ]
+    assert _sendable_goal_met(contacts, "Jane Doe") is False
+    assert _sendable_goal_met(contacts, None) is True
+    contacts.append(Contact(full_name="Jane Doe", email="jane@acme.com", email_status="valid"))
+    assert _sendable_goal_met(contacts, "Jane Doe") is True
 
 
 # ---------------------------------------------------------------- normalizers
@@ -388,6 +399,40 @@ async def test_contact_enrich_falls_through_to_hunter_on_empty():
 
 
 # ---------------------------------------------------------------- firecrawl provider
+
+
+@pytest.mark.asyncio
+async def test_sendable_goal_continues_after_unknown_email():
+    settings = Settings(
+        apollo_api_key="a", hunter_api_key="h", openrouter_api_key="",
+        firecrawl_api_key="", firecrawl_api_keys="", firecrawl_contact_api_key="",
+        firecrawl_contact_enrich_enabled=False,
+    )
+    service = SearchService(settings=settings)
+    service.cache.get_json = AsyncMock(return_value=None)
+    service.cache.set_json = AsyncMock()
+    service.usage.record_request = AsyncMock()
+    service.usage.record_provider = AsyncMock()
+    from app.providers.base import ProviderResponse
+
+    providers = service.manager.registry.providers_for("contact_enrich")
+    providers[0].run = AsyncMock(return_value=ProviderResponse(raw={
+        "contacts": [{"full_name": "Jane Doe", "role": "CEO",
+                      "email": "jane@acme.com", "email_status": "unknown"}],
+        "cost_usd": 0.01,
+    }))
+    providers[1].run = AsyncMock(return_value=ProviderResponse(raw={
+        "contacts": [{"full_name": "John Smith", "role": "CTO",
+                      "email": "john@acme.com", "email_status": "valid"}],
+        "cost_usd": 0.02,
+    }))
+    resp = await service.contact_enrich(ContactEnrichRequest(
+        name="Acme", domain="acme.com", person_name="Jane Doe", goal="sendable_email",
+    ))
+    assert resp.fallback_chain == ["apollo", "hunter"]
+    assert [c.email_status for c in resp.contacts] == ["valid", "unknown"]
+    assert resp.usage.cost_usd == 0.03
+    assert providers[1].run.call_args.args[0].extra["person_name"] == "Jane Doe"
 
 
 def test_anymailfinder_status_and_role_mapping():

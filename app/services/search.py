@@ -5,6 +5,28 @@ import logging
 import time
 from typing import Any
 
+
+_BLOCKED_CONTACT_LOCALS = {
+    "privacy", "gdpr", "legal", "compliance", "support", "noreply",
+    "donotreply", "abuse", "security", "careers", "jobs", "billing",
+    "admin", "postmaster", "dpo", "recruiting",
+}
+
+
+def _sendable_goal_met(contacts: list[Contact], person_name: str | None) -> bool:
+    """Stop the provider chain only for a valid, usable address of the target."""
+    target = " ".join((person_name or "").casefold().split())
+    for contact in contacts:
+        if not contact.email or contact.email_status != "valid":
+            continue
+        local = contact.email.split("@", 1)[0].split("+", 1)[0].lower()
+        if "".join(c for c in local if c.isalnum()) in _BLOCKED_CONTACT_LOCALS:
+            continue
+        if target and " ".join(contact.full_name.casefold().split()) != target:
+            continue
+        return True
+    return False
+
 from app.cache.redis import Cache, get_cache
 from app.config import Settings, get_settings
 from app.enrich.company_facets import (
@@ -723,15 +745,18 @@ class SearchService:
         name = (req.name or "").strip() or None
         domain = (req.domain or "").strip() or None
         target_role = (req.target_role or "").strip() or None
+        person_name = (req.person_name or "").strip() or None
         ai_search = bool(req.ai_search)
 
         cache_params = {
             "name": name,
             "domain": domain,
             "target_role": target_role,
+            "person_name": person_name,
             "limit": req.limit,
             "ai_search": ai_search,
-            "contact_enrich_schema": 1,
+            "goal": req.goal,
+            "contact_enrich_schema": 2,
         }
         cache_key = self.cache.make_key(
             "contact_enrich", name or domain or "", cache_params
@@ -777,6 +802,7 @@ class SearchService:
                 "name": name,
                 "domain": domain,
                 "target_role": target_role,
+                "person_name": person_name,
                 "limit": req.limit,
                 "ai_search": ai_search,
             },
@@ -844,11 +870,20 @@ class SearchService:
                         attempt["error"] = "no contacts returned"
                     attempts.append(attempt)
                     if ok:
-                        contacts = [Contact.model_validate(c) for c in raw_contacts][
-                            : req.limit
-                        ]
+                        found = [Contact.model_validate(c) for c in raw_contacts]
+                        if req.goal == "sendable_email":
+                            seen = {(c.email or "").lower() or c.linkedin_url or c.full_name.lower()
+                                    for c in contacts}
+                            for contact in found:
+                                key = (contact.email or "").lower() or contact.linkedin_url or contact.full_name.lower()
+                                if key not in seen:
+                                    contacts.append(contact)
+                                    seen.add(key)
+                        else:
+                            contacts = found[: req.limit]
                         provider_used = provider.name
-                        break
+                        if req.goal == "any_contact" or _sendable_goal_met(contacts, person_name):
+                            break
                 except Exception as exc:  # noqa: BLE001
                     latency_ms = (time.perf_counter() - started_p) * 1000
                     logger.warning(
@@ -912,13 +947,15 @@ class SearchService:
                 target_role=target_role,
                 provider_used=provider_used,
                 fallback_chain=chain,
-                contacts=contacts,
+                contacts=(sorted(contacts, key=lambda c: c.email_status == "valid", reverse=True)
+                          [: req.limit] if req.goal == "sendable_email" else contacts),
                 ok=ok,
                 failure=failure,
                 usage=usage,
                 meta={
                     "cache_hit": False,
                     "ai_search": ai_search,
+                    "goal": req.goal,
                     "providers_available": [p.name for p in providers],
                 },
             )
@@ -1052,6 +1089,7 @@ class SearchService:
                         limit=facet_limit,
                         language=language,
                         country=country,
+                        extra={"exclude_scrapingdog": exclude_scrapingdog},
                     ),
                 )
                 hits = list(raw.results or [])[:facet_limit]

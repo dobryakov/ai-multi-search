@@ -65,8 +65,10 @@ class ContactEnrichRequest(BaseModel):
     name: str | None = Field(default=None, max_length=300)
     domain: str | None = Field(default=None, max_length=253)
     target_role: str | None = Field(default=None, max_length=200)
+    person_name: str | None = Field(default=None, max_length=200)
     limit: int = Field(default=10, ge=1, le=25)
     ai_search: bool = False
+    goal: Literal["any_contact", "sendable_email"] = "any_contact"
 
     @model_validator(mode="after")
     def _require_name_or_domain(self) -> "ContactEnrichRequest":

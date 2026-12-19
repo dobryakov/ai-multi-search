@@ -215,8 +215,10 @@ def create_mcp() -> FastMCP:
         name: str | None = None,
         domain: str | None = None,
         target_role: str | None = None,
+        person_name: str | None = None,
         limit: int = 10,
         ai_search: bool = False,
+        goal: str = "any_contact",
     ) -> dict[str, Any]:
         """Find decision-maker contacts (+ verified email) for a company.
 
@@ -232,8 +234,10 @@ def create_mcp() -> FastMCP:
                 name=name,
                 domain=domain,
                 target_role=target_role,
+                person_name=person_name,
                 limit=limit,
                 ai_search=ai_search,
+                goal=goal,
             ),
             api_key_hint="mcp",
         )
