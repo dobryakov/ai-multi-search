@@ -33,11 +33,19 @@ class SearchRequest(BaseModel):
     enrich_facets: list[CompanyEnrichFacet] | None = None
     # Short disambiguation hint such as an industry; used only by enrich queries.
     enrich_context: str | None = Field(default=None, max_length=200)
+    # Optional provider allow-list (names as exposed by GET /v1/capabilities).
+    # None = no provider-name filter. Chain order still follows registry priority.
+    providers: list[str] | None = None
+    # Optional maximum provider cost (same unit as GET /v1/capabilities cost).
+    # None = no cost filter. Applied together with providers (intersection).
+    max_cost: int | None = Field(default=None, ge=0)
 
 
 class ScrapeRequest(BaseModel):
     url: HttpUrl
     formats: list[str] = Field(default_factory=lambda: ["markdown"])
+    providers: list[str] | None = None
+    max_cost: int | None = Field(default=None, ge=0)
 
 
 class LinkedInProfileRequest(BaseModel):

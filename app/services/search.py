@@ -13,6 +13,13 @@ _BLOCKED_CONTACT_LOCALS = {
 }
 
 
+def _canonical_providers(providers: list[str] | None) -> list[str] | None:
+    """Order-insensitive cache identity for a provider allow-list."""
+    if providers is None:
+        return None
+    return sorted(set(providers))
+
+
 def _sendable_goal_met(contacts: list[Contact], person_name: str | None) -> bool:
     """Stop the provider chain only for a valid, usable address of the target."""
     target = " ".join((person_name or "").casefold().split())
@@ -314,6 +321,23 @@ class SearchService:
         do_structure = want_structured(req.structured, capability)
         do_enrich = bool(req.enrich) and capability == "company_search"
         enrich_facets = list(req.enrich_facets) if req.enrich_facets is not None else None
+        # Reject impossible provider filters before cache lookup or any provider call.
+        if req.providers is not None or req.max_cost is not None:
+            if capability == "search_and_scrape":
+                validation_caps: list[CapabilityName] = ["web_search", "scrape"]
+            elif capability == "scrape":
+                validation_caps = ["scrape"]
+            elif do_enrich:
+                validation_caps = ["web_search"]
+            else:
+                validation_caps = [capability]
+            for validation_cap in validation_caps:
+                self.manager.validate_selection(
+                    validation_cap,
+                    providers=req.providers,
+                    max_cost=req.max_cost,
+                    exclude_scrapingdog=req.exclude_scrapingdog,
+                )
         cache_params = {
             "limit": req.limit,
             "language": req.language,
@@ -326,6 +350,8 @@ class SearchService:
             "enrich": do_enrich,
             "enrich_facets": enrich_facets,
             "enrich_context": req.enrich_context,
+            "providers": _canonical_providers(req.providers),
+            "max_cost": req.max_cost,
             "company_enrich_schema": 3,
         }
         cache_key = self.cache.make_key(capability, decision.normalized_query, cache_params)
@@ -380,7 +406,12 @@ class SearchService:
         try:
             if capability == "scrape":
                 url = str(decision.entities.get("url") or decision.normalized_query)
-                scrape_resp = await self._scrape_url(url, req.formats)
+                scrape_resp = await self._scrape_url(
+                    url,
+                    req.formats,
+                    providers=req.providers,
+                    max_cost=req.max_cost,
+                )
                 provider_attempts = scrape_resp["attempts"]
                 response = SearchResponse(
                     capability="scrape",
@@ -416,6 +447,8 @@ class SearchService:
                     language=req.language,
                     country=req.country,
                     extra={"exclude_scrapingdog": req.exclude_scrapingdog},
+                    providers=req.providers,
+                    max_cost=req.max_cost,
                 )
                 primary_capability = "web_search" if do_enrich else capability
                 raw, used, chain, attempts = await self.manager.execute(
@@ -443,6 +476,8 @@ class SearchService:
                         facet_allowlist=enrich_facets,
                         context=req.enrich_context or "",
                         exclude_scrapingdog=req.exclude_scrapingdog,
+                        providers=req.providers,
+                        max_cost=req.max_cost,
                     )
                     response.results = enrich_out["results"]
                     response.meta["enrich"] = True
@@ -1001,7 +1036,12 @@ class SearchService:
         started = time.perf_counter()
         url = str(req.url)
         try:
-            scrape_resp = await self._scrape_url(url, req.formats)
+            scrape_resp = await self._scrape_url(
+                url,
+                req.formats,
+                providers=req.providers,
+                max_cost=req.max_cost,
+            )
             latency_ms = (time.perf_counter() - started) * 1000
             response = SearchResponse(
                 capability="scrape",
@@ -1046,10 +1086,22 @@ class SearchService:
             )
             raise
 
-    async def _scrape_url(self, url: str, formats: list[str]) -> dict[str, Any]:
+    async def _scrape_url(
+        self,
+        url: str,
+        formats: list[str],
+        *,
+        providers: list[str] | None = None,
+        max_cost: int | None = None,
+    ) -> dict[str, Any]:
         raw, used, chain, attempts = await self.manager.execute(
             "scrape",
-            ProviderRequest(url=url, formats=formats),
+            ProviderRequest(
+                url=url,
+                formats=formats,
+                providers=providers,
+                max_cost=max_cost,
+            ),
         )
         return {
             "provider_used": used,
@@ -1069,6 +1121,8 @@ class SearchService:
         facet_allowlist: list[str] | None = None,
         context: str = "",
         exclude_scrapingdog: bool = False,
+        providers: list[str] | None = None,
+        max_cost: int | None = None,
     ) -> dict[str, Any]:
         """Sequential engage-research facet SERPs with a short delay (soft-fail per facet)."""
         name = company_name_for_facets(company_query)
@@ -1094,6 +1148,8 @@ class SearchService:
                         language=language,
                         country=country,
                         extra={"exclude_scrapingdog": exclude_scrapingdog},
+                        providers=providers,
+                        max_cost=max_cost,
                     ),
                 )
                 hits = list(raw.results or [])[:facet_limit]
@@ -1144,12 +1200,22 @@ class SearchService:
         query: str,
         decision: Any,
     ) -> SearchResponse:
+        if req.providers is not None or req.max_cost is not None:
+            for capability in ("web_search", "scrape"):
+                self.manager.validate_selection(
+                    capability,
+                    providers=req.providers,
+                    max_cost=req.max_cost,
+                    exclude_scrapingdog=req.exclude_scrapingdog,
+                )
         provider_req = ProviderRequest(
             query=query,
             limit=req.limit,
             language=req.language,
             country=req.country,
             extra={"exclude_scrapingdog": req.exclude_scrapingdog},
+            providers=req.providers,
+            max_cost=req.max_cost,
         )
         raw, used, chain, attempts = await self.manager.execute("web_search", provider_req)
         scrape_results: list[ScrapeResult] = []
@@ -1159,7 +1225,12 @@ class SearchService:
             if not item.url:
                 continue
             try:
-                part = await self._scrape_url(item.url, req.formats)
+                part = await self._scrape_url(
+                    item.url,
+                    req.formats,
+                    providers=req.providers,
+                    max_cost=req.max_cost,
+                )
                 scrape_results.extend(part["results"])
                 scrape_chain.extend(part["fallback_chain"])
                 all_attempts.extend(part["attempts"])

@@ -30,14 +30,43 @@ Local debug port defaults to `127.0.0.1:18100` (container still listens on `8000
 
 All routes (including `/health`, `/docs`, `/openapi.json`, `/v1/*`, `/ready`, `/mcp`) require `Authorization: Bearer <key>`. Empty `API_KEYS` is fail-closed (503).
 
-- `POST /v1/search` — `{ "query": "...", "type?": "web_search|person_search|...", "limit": 10, "structured?": true|false|null, "exclude_scrapingdog?": false, "enrich?": false, "enrich_facets?": ["funding", "vendors"], "enrich_context?": "software" }`
-- `POST /v1/scrape` — `{ "url": "https://...", "formats": ["markdown"] }`
+- `POST /v1/search` — `{ "query": "...", "type?": "web_search|person_search|...", "limit": 10, "structured?": true|false|null, "exclude_scrapingdog?": false, "enrich?": false, "enrich_facets?": ["funding", "vendors"], "enrich_context?": "software", "providers?": ["searxng"], "max_cost?": 5 }`
+- `POST /v1/scrape` — `{ "url": "https://...", "formats": ["markdown"], "providers?": ["trafilatura"], "max_cost?": 5 }`
 - `POST /v1/linkedin/profile` — forced Scrapingdog Profile API (see below)
 - `GET /v1/capabilities`
 - `GET /v1/usage` — provider counters + OpenRouter cost (all-time and today UTC)
 - `GET /health` (requires Bearer)
 - `GET /ready` (requires Bearer)
 - `GET /docs`, `/redoc`, `/openapi.json` (requires Bearer)
+
+### Provider selection filters (`providers` / `max_cost`)
+
+`POST /v1/search`, `POST /v1/scrape`, and the MCP tools `search`, `search_web`, `scrape`, and `search_and_scrape` accept two optional filters:
+
+| Field | Meaning |
+|---|---|
+| `providers` | `list[str] \| null` — allow-list of provider names (names from `GET /v1/capabilities`, e.g. `searxng`, `serper`, `trafilatura`, `crawl4ai`). `null`/omitted = no name filter; `[]` matches no provider. Chain order still follows provider priority. |
+| `max_cost` | `int \| null` — maximum provider `cost` (same scale as `GET /v1/capabilities`); providers with `cost > max_cost` are not called. `null`/omitted = no cost filter. |
+
+Both filters are applied together as an **intersection** (a provider must be named in `providers` when supplied and have `cost <= max_cost` when supplied). Providers outside the resulting chain are never called, including on empty results or errors, and there is no fallback to a paid/disallowed provider.
+
+If the filters leave **no available provider** for the capability (for example an unknown name, `providers: []`, or a cost limit below every provider), the request fails with HTTP **400** and body `detail: {"code": "no_allowed_providers", "message": "...", "capability": "..."}`; MCP tools return `{ "error": "no_allowed_providers", "code": "no_allowed_providers", ... }`. If allowed providers run but return empty/error, the response is a normal `ok: false` empty result whose `usage.providers[]` and `failure.reasons[]` list only those allowed providers. Calls without either field keep the previous default chain behavior.
+
+For `search_and_scrape` (MCP `search_and_scrape`, or `POST /v1/search` with `"scrape": true`), the same filters apply to **both** the `web_search` and `scrape` phases, and each phase must leave at least one allowed provider (otherwise 400 `no_allowed_providers` before any provider runs).
+
+Cache keys for `/v1/search` include the canonical `providers` list and `max_cost`, so filtered and unfiltered requests can never share a cached response (a paid-provider answer is never returned for a `providers: ["searxng"]` request, and vice versa). `/v1/scrape` has no response cache.
+
+Search with only the free SearXNG provider:
+
+```json
+{"query":"site:hh.ru/vacancy сметчик Екатеринбург","providers":["searxng"]}
+```
+
+Scrape with only Trafilatura:
+
+```json
+{"url":"https://example.com/vacancy/123","providers":["trafilatura"]}
+```
 
 ### Structured response (`structured`)
 
@@ -92,7 +121,9 @@ Opt-in engage research for `company_search` only (`enrich: true`, default **fals
 Streamable HTTP endpoint: `{PUBLIC_BASE_URL}/mcp`  
 Local: `http://127.0.0.1:18100/mcp`
 
-Tools: `search`, `search_web`, `search_person`, `search_company`, `scrape`, `linkedin_profile`, `list_capabilities`, `get_usage`
+Tools: `search`, `search_web`, `search_person`, `search_company`, `scrape`, `search_and_scrape`, `linkedin_profile`, `list_capabilities`, `get_usage`
+
+`search`, `search_web`, `scrape`, and `search_and_scrape` accept the optional `providers` and `max_cost` filter arguments described above (`providers: string[] | null`, `max_cost: integer | null`); the remaining tool arguments are unchanged.
 
 Each search/scrape/MCP tool response includes a top-level `usage` block for **this request**:
 
@@ -281,4 +312,23 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -e '.[dev]'
 pytest -q
+```
+
+### Running tests inside the Kanban OpenCode runner
+
+The runner image is Alpine (musl, Python 3.14), incompatible with the host's
+glibc/3.12 `.venv` (compiled deps like lxml/asyncpg/uvloop won't load there).
+A separate `.venv-runner` is built once against the runner image and used only
+inside it; `scripts/test.sh` picks whichever venv matches the current platform,
+so the same command works on the host and inside the container:
+
+```bash
+./scripts/test.sh -q
+```
+
+To (re)build `.venv-runner` after a dependency change:
+
+```bash
+docker run --rm -v "$PWD":/workspace -w /workspace kanban-opencode-runner:2.6.7 \
+  sh -c 'rm -rf .venv-runner && python3 -m venv .venv-runner && .venv-runner/bin/pip install -e .[dev]'
 ```

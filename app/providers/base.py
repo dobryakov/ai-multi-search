@@ -16,6 +16,9 @@ class ProviderRequest:
     country: str | None = None
     formats: list[str] = field(default_factory=lambda: ["markdown"])
     extra: dict[str, Any] = field(default_factory=dict)
+    # Optional selection filters propagated from SearchRequest / ScrapeRequest.
+    providers: list[str] | None = None
+    max_cost: int | None = None
 
 
 @dataclass

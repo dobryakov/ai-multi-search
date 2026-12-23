@@ -16,7 +16,7 @@ from app.normalize.schema import (
     SearchRequest,
     SearchResponse,
 )
-from app.providers.errors import ProviderEndpointError
+from app.providers.errors import ProviderEndpointError, ProviderSelectionError
 from app.providers.scrapingdog_profile import LinkedInProfileValidationError
 from app.services.search import SearchService
 
@@ -49,6 +49,14 @@ def _upstream_status(exc: ProviderEndpointError) -> int:
     return status.HTTP_502_BAD_GATEWAY
 
 
+def _selection_detail(exc: ProviderSelectionError) -> dict:
+    return {
+        "code": exc.code,
+        "message": str(exc),
+        "capability": exc.capability,
+    }
+
+
 @router.get("/capabilities", response_model=CapabilitiesResponse)
 async def list_capabilities(
     _: str = Depends(require_api_key),
@@ -77,7 +85,13 @@ async def search(
     if not allowed:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limit exceeded")
     hint = api_key[:4] if api_key != "anonymous" else "anon"
-    return await service.search(body, api_key_hint=hint)
+    try:
+        return await service.search(body, api_key_hint=hint)
+    except ProviderSelectionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_selection_detail(exc),
+        ) from exc
 
 
 @router.post("/scrape", response_model=SearchResponse)
@@ -91,7 +105,13 @@ async def scrape(
     if not allowed:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limit exceeded")
     hint = api_key[:4] if api_key != "anonymous" else "anon"
-    return await service.scrape(body, api_key_hint=hint)
+    try:
+        return await service.scrape(body, api_key_hint=hint)
+    except ProviderSelectionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_selection_detail(exc),
+        ) from exc
 
 
 @router.post("/contact-enrich", response_model=ContactEnrichResponse)

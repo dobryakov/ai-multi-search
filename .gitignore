@@ -1,6 +1,7 @@
 .env
 .cursor/
 .venv/
+.venv-runner/
 __pycache__/
 *.py[cod]
 *.egg-info/

@@ -17,7 +17,7 @@ from app.normalize.schema import (
     ScrapeRequest,
     SearchRequest,
 )
-from app.providers.errors import ProviderEndpointError
+from app.providers.errors import ProviderEndpointError, ProviderSelectionError
 from app.providers.scrapingdog_profile import LinkedInProfileValidationError
 from app.services.search import SearchService
 
@@ -33,6 +33,17 @@ def _svc() -> SearchService:
     if _service is None:
         raise RuntimeError("Search service is not bound to MCP")
     return _service
+
+
+def _selection_error(exc: ProviderSelectionError) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "error": "no_allowed_providers",
+        "code": exc.code,
+        "message": str(exc),
+        "capability": exc.capability,
+        "status": 400,
+    }
 
 
 def _mcp_transport_security() -> TransportSecuritySettings:
@@ -85,23 +96,32 @@ def create_mcp() -> FastMCP:
         country: str | None = None,
         structured: bool | None = None,
         enrich: bool = False,
+        providers: list[str] | None = None,
+        max_cost: int | None = None,
     ) -> dict[str, Any]:
         """Search the internet. Intent is classified automatically (LLM then heuristics).
 
         structured: null=auto (on for person/company), true/false to force.
         enrich: engage research fan-out for company_search (default false).
+        providers: optional allow-list of provider names (from /v1/capabilities).
+        max_cost: optional max provider cost (intersected with providers).
         """
-        resp = await _svc().search(
-            SearchRequest(
-                query=query,
-                limit=limit,
-                language=language,
-                country=country,
-                structured=structured,
-                enrich=enrich,
-            ),
-            api_key_hint="mcp",
-        )
+        try:
+            resp = await _svc().search(
+                SearchRequest(
+                    query=query,
+                    limit=limit,
+                    language=language,
+                    country=country,
+                    structured=structured,
+                    enrich=enrich,
+                    providers=providers,
+                    max_cost=max_cost,
+                ),
+                api_key_hint="mcp",
+            )
+        except ProviderSelectionError as exc:
+            return _selection_error(exc)
         return resp.model_dump(mode="json")
 
     @server.tool()
@@ -111,19 +131,29 @@ def create_mcp() -> FastMCP:
         language: str | None = None,
         country: str | None = None,
         structured: bool | None = None,
+        providers: list[str] | None = None,
+        max_cost: int | None = None,
     ) -> dict[str, Any]:
-        """Explicit web search (skips LLM intent classification)."""
-        resp = await _svc().search(
-            SearchRequest(
-                query=query,
-                type="web_search",
-                limit=limit,
-                language=language,
-                country=country,
-                structured=structured,
-            ),
-            api_key_hint="mcp",
-        )
+        """Explicit web search (skips LLM intent classification).
+
+        providers/max_cost optionally restrict which providers may be called.
+        """
+        try:
+            resp = await _svc().search(
+                SearchRequest(
+                    query=query,
+                    type="web_search",
+                    limit=limit,
+                    language=language,
+                    country=country,
+                    structured=structured,
+                    providers=providers,
+                    max_cost=max_cost,
+                ),
+                api_key_hint="mcp",
+            )
+        except ProviderSelectionError as exc:
+            return _selection_error(exc)
         return resp.model_dump(mode="json")
 
     @server.tool()
@@ -168,18 +198,64 @@ def create_mcp() -> FastMCP:
         return resp.model_dump(mode="json")
 
     @server.tool()
-    async def scrape(url: str, formats: list[str] | None = None) -> dict[str, Any]:
+    async def scrape(
+        url: str,
+        formats: list[str] | None = None,
+        providers: list[str] | None = None,
+        max_cost: int | None = None,
+    ) -> dict[str, Any]:
         """Scrape a single public URL into markdown/text.
 
         On failure returns ok=false plus failure={code, message, reasons[]} —
         each reason has provider, outcome, code (http_403 / http_402 / cooldown_…),
         and the upstream message. Check failure before treating empty
         scrape_results as a soft miss.
+        providers/max_cost optionally restrict which scrape providers may be called.
         """
-        resp = await _svc().scrape(
-            ScrapeRequest(url=url, formats=formats or ["markdown"]),  # type: ignore[arg-type]
-            api_key_hint="mcp",
-        )
+        try:
+            resp = await _svc().scrape(
+                ScrapeRequest(  # type: ignore[arg-type]
+                    url=url,
+                    formats=formats or ["markdown"],
+                    providers=providers,
+                    max_cost=max_cost,
+                ),
+                api_key_hint="mcp",
+            )
+        except ProviderSelectionError as exc:
+            return _selection_error(exc)
+        return resp.model_dump(mode="json")
+
+    @server.tool()
+    async def search_and_scrape(
+        query: str,
+        limit: int = 10,
+        language: str | None = None,
+        country: str | None = None,
+        providers: list[str] | None = None,
+        max_cost: int | None = None,
+    ) -> dict[str, Any]:
+        """Search the web, then scrape the top result URLs (composite capability).
+
+        providers/max_cost apply to both phases, so the filtered web_search and
+        scrape chains must each leave at least one allowed provider.
+        """
+        try:
+            resp = await _svc().search(
+                SearchRequest(
+                    query=query,
+                    type="search_and_scrape",
+                    scrape=True,
+                    limit=limit,
+                    language=language,
+                    country=country,
+                    providers=providers,
+                    max_cost=max_cost,
+                ),
+                api_key_hint="mcp",
+            )
+        except ProviderSelectionError as exc:
+            return _selection_error(exc)
         return resp.model_dump(mode="json")
 
     @server.tool()

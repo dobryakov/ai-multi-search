@@ -8,6 +8,7 @@ from app.capabilities.registry import CapabilityRegistry
 from app.config import Settings, get_settings
 from app.normalize.schema import CapabilityName, SearchResultItem
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
+from app.providers.errors import ProviderSelectionError
 from app.providers.cooldown import (
     ProviderCooldownout,
     cooldown_reason_from_error,
@@ -61,11 +62,12 @@ class ProviderManager:
         self.usage = usage or get_usage_tracker()
         self.cooldown = cooldown or get_provider_cooldown()
 
-    async def execute(
+    def _candidate_providers(
         self,
         capability: CapabilityName,
-        request: ProviderRequest,
-    ) -> tuple[ProviderResponse, str | None, list[str], list[dict[str, Any]]]:
+        *,
+        exclude_scrapingdog: bool = False,
+    ) -> list[BaseProvider]:
         providers = self.registry.providers_for(capability, only_available=True)
         # Scrapingdog /google is forbidden: never call it, even if a registry still lists it.
         providers = [p for p in providers if p.name != "scrapingdog_google"]
@@ -73,6 +75,96 @@ class ProviderManager:
         # specialized + web_search.
         deferred_company = [p for p in providers if p.name == "scrapingdog_company"]
         providers = [p for p in providers if p.name != "scrapingdog_company"]
+        # For person/company: after specialized providers, continue into cheaper web_search
+        # providers. scrapingdog_google stays out of this hop.
+        if capability in {"person_search", "company_search"}:
+            seen = {p.name for p in providers}
+            for provider in self.registry.providers_for("web_search", only_available=True):
+                if provider.name == "scrapingdog_google":
+                    continue
+                if provider.name not in seen:
+                    providers.append(provider)
+                    seen.add(provider.name)
+        if deferred_company:
+            providers.extend(deferred_company)
+        if exclude_scrapingdog:
+            providers = [p for p in providers if not p.name.startswith("scrapingdog_")]
+        return providers
+
+    @staticmethod
+    def _filter_providers(
+        providers: list[BaseProvider],
+        *,
+        providers_filter: list[str] | None,
+        max_cost: int | None,
+    ) -> list[BaseProvider]:
+        filtered = list(providers)
+        if providers_filter is not None:
+            allowed = set(providers_filter)
+            filtered = [p for p in filtered if p.name in allowed]
+        if max_cost is not None:
+            filtered = [p for p in filtered if p.cost <= max_cost]
+        return filtered
+
+    def select_providers(
+        self,
+        capability: CapabilityName,
+        *,
+        providers: list[str] | None = None,
+        max_cost: int | None = None,
+        exclude_scrapingdog: bool = False,
+    ) -> list[BaseProvider]:
+        """Return the capability chain after optional provider/cost filters.
+
+        Filters are intersected and preserve the registry chain order. When a
+        filter is supplied and removes every available provider, raise
+        ProviderSelectionError (``no_allowed_providers``) instead of returning
+        an empty chain. Calls without filters keep the legacy empty-chain
+        behavior.
+        """
+        candidates = self._candidate_providers(
+            capability, exclude_scrapingdog=exclude_scrapingdog
+        )
+        filtered = self._filter_providers(
+            candidates,
+            providers_filter=providers,
+            max_cost=max_cost,
+        )
+        if (providers is not None or max_cost is not None) and not filtered:
+            raise ProviderSelectionError(
+                capability,
+                providers=providers,
+                max_cost=max_cost,
+            )
+        return filtered
+
+    def validate_selection(
+        self,
+        capability: CapabilityName,
+        *,
+        providers: list[str] | None = None,
+        max_cost: int | None = None,
+        exclude_scrapingdog: bool = False,
+    ) -> list[BaseProvider]:
+        """Validate a filtered chain without executing any provider."""
+        return self.select_providers(
+            capability,
+            providers=providers,
+            max_cost=max_cost,
+            exclude_scrapingdog=exclude_scrapingdog,
+        )
+
+    async def execute(
+        self,
+        capability: CapabilityName,
+        request: ProviderRequest,
+    ) -> tuple[ProviderResponse, str | None, list[str], list[dict[str, Any]]]:
+        providers = self.select_providers(
+            capability,
+            providers=request.providers,
+            max_cost=request.max_cost,
+            exclude_scrapingdog=bool((request.extra or {}).get("exclude_scrapingdog")),
+        )
         # Scrapingdog has no people-by-name API. Name queries → SERP chain with
         # site:linkedin.com/in. Explicit LinkedIn person id/URL → Profile API
         # (scrapingdog_people, expensive) may run; still append site: for fallbacks.
@@ -89,22 +181,9 @@ class ProviderManager:
                 url=request.url,
                 formats=request.formats,
                 extra=extra,
+                providers=request.providers,
+                max_cost=request.max_cost,
             )
-        # For person/company: after specialized providers, continue into cheaper web_search
-        # providers. scrapingdog_google stays out of this hop.
-        if capability in {"person_search", "company_search"}:
-            seen = {p.name for p in providers}
-            for provider in self.registry.providers_for("web_search", only_available=True):
-                if provider.name == "scrapingdog_google":
-                    continue
-                if provider.name not in seen:
-                    providers.append(provider)
-                    seen.add(provider.name)
-        if deferred_company:
-            providers.extend(deferred_company)
-
-        if request.extra.get("exclude_scrapingdog"):
-            providers = [p for p in providers if not p.name.startswith("scrapingdog_")]
 
         chain: list[str] = []
         attempts: list[dict[str, Any]] = []
