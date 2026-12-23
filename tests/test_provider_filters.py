@@ -226,7 +226,7 @@ async def test_manager_filters_intersect_and_preserve_order():
         cooldown=FakeCooldown(),
     )
 
-    _response, used, chain, _attempts = await manager.execute(
+    response, used, chain, attempts = await manager.execute(
         "web_search",
         ProviderRequest(
             query="q",
@@ -235,8 +235,14 @@ async def test_manager_filters_intersect_and_preserve_order():
         ),
     )
 
-    assert used == "searxng"
+    # Intersection: serper is in the allow-list but excluded by max_cost, so
+    # only searxng runs; it returns empty and there is NO fallback to the
+    # cost-filtered serper (used stays None on an empty-only chain).
+    assert used is None
+    assert response.results == []
     assert chain == ["searxng"]
+    assert [a["provider"] for a in attempts] == ["searxng"]
+    assert attempts[0]["outcome"] == "empty"
     assert len(serper.calls) == 0
 
 
