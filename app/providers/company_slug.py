@@ -5,10 +5,7 @@ from __future__ import annotations
 import re
 from urllib.parse import unquote
 
-_COMPANY_URL_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?linkedin\.com/company/([^/?#\s]+)",
-    re.I,
-)
+_COMPANY_URL_RE = re.compile(r"^(?:https?://)?(?:www\.)?linkedin\.com/company/([^/?#\s]+)", re.I)
 
 _CORP_TOKENS = {
     "inc",
