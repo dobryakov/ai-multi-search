@@ -154,9 +154,26 @@ async def test_scrapingdog_company_deferred_after_cheap_web():
         ProviderRequest(query="amazon", limit=5),
     )
     assert used == "scrapingdog_company"
-    assert chain == ["serper_company", "searxng", "scrapingdog_company"]
+    assert chain == ["searxng", "serper_company", "scrapingdog_company"]
     assert "scrapingdog_google" not in chain
     assert response.results[0].source == "scrapingdog_company"
+
+
+def test_default_company_search_starts_with_web_search():
+    settings = Settings(
+        searxng_url="http://searxng:8080",
+        serper_api_key="s",
+        serpapi_api_key="sa",
+        firecrawl_api_key="fc",
+        scrapingdog_api_key="sd",
+    )
+    registry = CapabilityRegistry(build_default_providers(settings))
+    manager = ProviderManager(registry)
+    names = [p.name for p in manager._candidate_providers("company_search")]
+    assert names[0] == "searxng"
+    assert names.index("searxng") < names.index("firecrawl_company")
+    assert names.index("serper") < names.index("firecrawl_company")
+    assert names[-1] == "scrapingdog_company"
 
 
 class ScrapingdogFallbackProvider(OkProvider):

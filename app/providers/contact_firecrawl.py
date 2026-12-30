@@ -38,15 +38,17 @@ class FirecrawlContactProvider(BaseProvider):
     provider issues up to a few calls (one per mapped category) to collect
     distinct contacts. Uses the same Firecrawl key pool as search/scrape
     (dedicated ``FIRECRAWL_CONTACT_API_KEY`` overrides to a single key).
-    Primary provider — falls back to Apollo/Hunter/Dropcontact on cooldown
-    (402/429), terms (403) or no result.
+    Opt-in last paid hop after Apollo/Hunter/Dropcontact. A successful
+    decision-maker hit spends Firecrawl credits (Alexandria lists 17 credits
+    per Anymail Finder credit). Disabled unless
+    ``FIRECRAWL_CONTACT_ENRICH_ENABLED=true``.
     """
 
     name = "firecrawl_contact"
     capability = "contact_enrich"
-    priority = 5
+    priority = 40
     cost = 55
-    # Cap calls so cost stays bounded (each hit can be ~100 Firecrawl credits).
+    # Cap calls so cost stays bounded (each category is a billed Alexandria call).
     max_calls = 3
 
     def __init__(

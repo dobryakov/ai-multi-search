@@ -301,9 +301,10 @@ def create_mcp() -> FastMCP:
         Provide at least one of name or domain. target_role narrows the people
         (e.g. "Head of Marketing"). Returns contacts[] with full_name, role,
         linkedin_url, email, email_status (valid|catch_all|invalid|unknown),
-        confidence and source_url. Key-gated chain (Firecrawl → Apollo →
-        Hunter → Dropcontact); set ai_search=true to also try Perplexity
-        web-search last. On failure returns ok=false + failure{code,message}.
+        confidence and source_url. Key-gated chain (Apollo → Hunter →
+        Dropcontact; Firecrawl Contact only when enabled); set ai_search=true
+        to also try Perplexity web-search last. On failure returns ok=false +
+        failure{code,message}.
         """
         resp = await _svc().contact_enrich(
             ContactEnrichRequest(

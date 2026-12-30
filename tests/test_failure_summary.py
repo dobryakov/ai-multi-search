@@ -32,6 +32,8 @@ def test_classify_http_402_and_cooldown():
     )
     assert classify_attempt_error("skipped_cooldown", "cooldown:http_402") == "cooldown_http_402"
     assert classify_attempt_error("empty", "empty extract (no markdown/text/html)") == "empty_result"
+    assert classify_attempt_error("error", "URL DNS resolution failed") == "dns_unresolved"
+    assert classify_attempt_error("error", "URL blocked by SSRF protection") == "blocked_url"
 
 
 def test_summarize_scrape_chain():

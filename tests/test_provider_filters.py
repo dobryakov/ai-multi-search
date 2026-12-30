@@ -41,6 +41,7 @@ class FakeCache:
         self.data: dict[str, dict] = {}
         self.gets: list[str] = []
         self.sets: list[str] = []
+        self.ttls: dict[str, int | None] = {}
 
     @staticmethod
     def make_key(capability: str, query: str, params: dict) -> str:
@@ -50,9 +51,11 @@ class FakeCache:
         self.gets.append(key)
         return self.data.get(key)
 
-    async def set_json(self, key: str, value: dict) -> None:  # noqa: ANN201
+    async def set_json(self, key: str, value: dict, ttl: int | None = None) -> None:  # noqa: ANN201
         self.sets.append(key)
         self.data[key] = value
+        self.ttls = getattr(self, "ttls", {})
+        self.ttls[key] = ttl
 
 
 class FakeUsage:
@@ -445,6 +448,46 @@ async def test_scrape_without_filters_keeps_fallback_behavior():
     assert response.ok is True
     assert response.provider_used == "crawl4ai"
     assert response.fallback_chain == ["trafilatura", "crawl4ai"]
+
+
+@pytest.mark.asyncio
+async def test_scrape_response_is_cached_by_url_and_filters():
+    trafilatura = FakeProvider(
+        "trafilatura",
+        capability="scrape",
+        priority=10,
+        cost=5,
+    )
+    firecrawl = FakeProvider(
+        "firecrawl_scrape",
+        capability="scrape",
+        priority=40,
+        cost=40,
+    )
+    cache = FakeCache()
+    service, _cache, _manager = _service([trafilatura, firecrawl], cache=cache)
+
+    first = await service.scrape(ScrapeRequest(url="https://example.com"))
+    second = await service.scrape(ScrapeRequest(url="https://example.com"))
+    filtered = await service.scrape(
+        ScrapeRequest(url="https://example.com", max_cost=5)
+    )
+
+    assert first.ok is True
+    assert first.usage.cache_hit is False
+    assert second.usage.cache_hit is True
+    assert second.usage.cost_usd == 0.0
+    assert second.scrape_results[0].markdown == first.scrape_results[0].markdown
+    assert len(trafilatura.calls) == 2  # default miss + max_cost miss
+    assert filtered.usage.cache_hit is False
+    assert filtered.provider_used == "trafilatura"
+
+    again_filtered = await service.scrape(
+        ScrapeRequest(url="https://example.com", max_cost=5)
+    )
+    assert again_filtered.usage.cache_hit is True
+    assert len(trafilatura.calls) == 2
+    assert set(cache.ttls.values()) == {86400}
 
 
 @pytest.mark.asyncio

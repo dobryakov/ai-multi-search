@@ -6,6 +6,7 @@ from typing import Any
 
 from app.capabilities.registry import CapabilityRegistry
 from app.config import Settings, get_settings
+from app.normalize.failure import classify_attempt_error
 from app.normalize.schema import CapabilityName, SearchResultItem
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
 from app.providers.errors import ProviderSelectionError
@@ -71,20 +72,27 @@ class ProviderManager:
         providers = self.registry.providers_for(capability, only_available=True)
         # Scrapingdog /google is forbidden: never call it, even if a registry still lists it.
         providers = [p for p in providers if p.name != "scrapingdog_google"]
-        # Expensive Scrapingdog company Profile API (~50 credits): keep after cheaper
-        # specialized + web_search.
+        # Expensive Scrapingdog company Profile API (~50 credits): keep last.
         deferred_company = [p for p in providers if p.name == "scrapingdog_company"]
         providers = [p for p in providers if p.name != "scrapingdog_company"]
-        # For person/company: after specialized providers, continue into cheaper web_search
-        # providers. scrapingdog_google stays out of this hop.
-        if capability in {"person_search", "company_search"}:
+        web_search = [
+            p
+            for p in self.registry.providers_for("web_search", only_available=True)
+            if p.name != "scrapingdog_google"
+        ]
+        if capability == "person_search":
+            # Specialized person providers first, then ordinary web_search.
             seen = {p.name for p in providers}
-            for provider in self.registry.providers_for("web_search", only_available=True):
-                if provider.name == "scrapingdog_google":
-                    continue
+            for provider in web_search:
                 if provider.name not in seen:
                     providers.append(provider)
                     seen.add(provider.name)
+        elif capability == "company_search":
+            # Ordinary web_search first (SearXNG/Serper/…), then specialized
+            # company hops such as firecrawl_company. scrapingdog_google stays out.
+            seen = {p.name for p in web_search}
+            specialized = [p for p in providers if p.name not in seen]
+            providers = [*web_search, *specialized]
         if deferred_company:
             providers.extend(deferred_company)
         if exclude_scrapingdog:
@@ -287,6 +295,17 @@ class ProviderManager:
                     err_attempt["endpoint_attempts"] = endpoint_attempts
                 attempts.append(err_attempt)
                 errors.append(f"{provider.name}: {exc}")
+                # A host that does not resolve, or an SSRF target, will not
+                # become fetchable on Crawl4AI/Firecrawl. Stop the scrape chain.
+                if capability == "scrape" and classify_attempt_error(
+                    "error", str(exc)
+                ) in {"dns_unresolved", "blocked_url"}:
+                    logger.warning(
+                        "Stopping scrape chain after unfetchable URL provider=%s: %s",
+                        provider.name,
+                        exc,
+                    )
+                    break
 
         if not chain:
             logger.warning("No providers available for capability=%s", capability)
@@ -324,7 +343,7 @@ def build_default_providers(settings: Settings | None = None) -> list[BaseProvid
         Crawl4AIProvider(settings),
         FirecrawlScrapeProvider(settings),
         # Contact enrichment (decision-maker + verified email). Key-gated.
-        # Firecrawl Alexandria is primary (priority 5); falls back to the rest.
+        # Firecrawl Alexandria is opt-in and last among dedicated contact APIs.
         FirecrawlContactProvider(settings),
         ApolloContactProvider(settings),
         HunterContactProvider(settings),

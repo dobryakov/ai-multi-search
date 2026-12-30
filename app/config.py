@@ -27,6 +27,8 @@ class Settings(BaseSettings):
 
     redis_url: str = "redis://redis:6379/0"
     cache_ttl_seconds: int = 900
+    # /v1/scrape page cache; search/contact keep CACHE_TTL_SECONDS.
+    scrape_cache_ttl_seconds: int = 86400
     rate_limit_per_minute: int = 60
     # Skip providers after 401/402/403/429 (or quota-like errors) for this many seconds.
     provider_cooldown_seconds: int = 900
@@ -76,11 +78,11 @@ class Settings(BaseSettings):
     apollo_api_keys: str = ""
     hunter_api_key: str = ""
     dropcontact_api_key: str = ""
-    # Firecrawl Alexandria contact path (anymailfinder decision-maker + verify),
-    # primary provider when enabled. Reuses firecrawl_api_key by default; a
-    # dedicated key overrides it. Opt-in so the shared Firecrawl key is not
-    # spent on contacts unless intended.
-    firecrawl_contact_enrich_enabled: bool = True
+    # Firecrawl Alexandria contact path (anymailfinder decision-maker + verify).
+    # Off by default: a hit spends Firecrawl credits from the same monthly
+    # scrape/search budget. Reuses firecrawl_api_key unless a dedicated key is
+    # set. When enabled, runs after Apollo/Hunter/Dropcontact.
+    firecrawl_contact_enrich_enabled: bool = False
     firecrawl_contact_api_key: str = ""
     # Optional per-record USD estimates surfaced in usage.cost_usd. These APIs
     # bill in credits, not USD, so leave 0.0 unless you want an estimate.

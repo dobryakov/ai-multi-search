@@ -544,7 +544,7 @@ async def test_firecrawl_403_raises_provider_endpoint_error():
 
 
 @pytest.mark.asyncio
-async def test_contact_enrich_firecrawl_primary_then_fallback():
+async def test_contact_enrich_apollo_primary_then_optional_firecrawl():
     settings = Settings(
         firecrawl_api_key="fc",
         firecrawl_contact_enrich_enabled=True,
@@ -559,14 +559,13 @@ async def test_contact_enrich_firecrawl_primary_then_fallback():
     service.usage.record_provider = AsyncMock()
 
     providers = service.manager.registry.providers_for("contact_enrich")
-    assert providers[0].name == "firecrawl_contact"
-    assert [p.name for p in providers[:3]] == ["firecrawl_contact", "apollo", "hunter"]
+    assert [p.name for p in providers[:3]] == ["apollo", "hunter", "firecrawl_contact"]
 
-    # Firecrawl is the primary and returns a contact → it wins.
+    # Apollo is the primary and returns a contact → it wins.
     providers[0].run = AsyncMock(  # type: ignore[method-assign]
         return_value=ProviderResponse(
             raw={
-                "provider": "firecrawl_contact",
+                "provider": "apollo",
                 "contacts": [
                     {
                         "full_name": "Mia Marketing",
@@ -582,23 +581,23 @@ async def test_contact_enrich_firecrawl_primary_then_fallback():
             }
         )
     )
-    apollo_spy = AsyncMock()
     hunter_spy = AsyncMock()
-    providers[1].run = apollo_spy  # type: ignore[method-assign]
-    providers[2].run = hunter_spy  # type: ignore[method-assign]
+    firecrawl_spy = AsyncMock()
+    providers[1].run = hunter_spy  # type: ignore[method-assign]
+    providers[2].run = firecrawl_spy  # type: ignore[method-assign]
 
     resp = await service.contact_enrich(
         ContactEnrichRequest(name="Acme", domain="acme.com", target_role="CMO")
     )
     assert resp.ok is True
-    assert resp.provider_used == "firecrawl_contact"
+    assert resp.provider_used == "apollo"
     assert resp.contacts[0].email == "cmo@acme.com"
-    apollo_spy.assert_not_called()
     hunter_spy.assert_not_called()
+    firecrawl_spy.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_contact_enrich_firecrawl_terms_falls_back_to_hunter():
+async def test_contact_enrich_firecrawl_last_when_enabled():
     settings = Settings(
         firecrawl_api_key="fc",
         firecrawl_contact_enrich_enabled=True,
@@ -613,40 +612,24 @@ async def test_contact_enrich_firecrawl_terms_falls_back_to_hunter():
     service.usage.record_provider = AsyncMock()
 
     providers = service.manager.registry.providers_for("contact_enrich")
-    providers[0].run = AsyncMock(  # firecrawl: terms not accepted
+    assert [p.name for p in providers[:3]] == ["apollo", "hunter", "firecrawl_contact"]
+    providers[0].run = AsyncMock(  # apollo: empty
+        return_value=ProviderResponse(raw={"provider": "apollo", "contacts": []})
+    )
+    providers[1].run = AsyncMock(  # hunter: empty
+        return_value=ProviderResponse(raw={"provider": "hunter", "contacts": []})
+    )
+    providers[2].run = AsyncMock(  # firecrawl: terms not accepted
         side_effect=ProviderEndpointError(
             "firecrawl alexandria not available (HTTP 403)",
             endpoint="people/decision-maker",
             endpoint_attempts=[{"status_code": 403, "reason": "terms_or_not_enabled"}],
         )
     )
-    providers[1].run = AsyncMock(  # apollo: empty
-        return_value=ProviderResponse(raw={"provider": "apollo", "contacts": []})
-    )
-    providers[2].run = AsyncMock(  # hunter: has a contact
-        return_value=ProviderResponse(
-            raw={
-                "provider": "hunter",
-                "contacts": [
-                    {
-                        "full_name": "John Smith",
-                        "role": "CTO",
-                        "email": "cto@acme.com",
-                        "email_status": "valid",
-                        "confidence": 0.9,
-                        "source_url": "https://acme.com/team",
-                    }
-                ],
-                "cost_usd": 0.0,
-            }
-        )
-    )
 
     resp = await service.contact_enrich(ContactEnrichRequest(domain="acme.com"))
-    assert resp.ok is True
-    assert resp.provider_used == "hunter"
-    assert resp.fallback_chain == ["firecrawl_contact", "apollo", "hunter"]
-    # The 403 terms error is recorded on the firecrawl attempt.
+    assert resp.ok is False
+    assert resp.fallback_chain == ["apollo", "hunter", "firecrawl_contact"]
     fc_attempt = next(p for p in resp.usage.providers if p.provider == "firecrawl_contact")
     assert fc_attempt.outcome == "error"
 

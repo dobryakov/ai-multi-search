@@ -45,30 +45,36 @@ def report_proxy_failure(client: httpx.AsyncClient, reason: str = "") -> None:
         get_proxy_pool().mark_failed(proxy, reason=reason)
 
 
-def is_safe_public_url(url: str) -> bool:
-    """Block obvious SSRF targets (localhost, private, link-local, metadata)."""
+def public_url_block_reason(url: str) -> str | None:
+    """Return why ``url`` must not be fetched, or None when it is a public host.
+
+    ``dns`` means the hostname did not resolve. ``ssrf`` covers localhost,
+    private/link-local/metadata targets, and non-http(s) URLs. DNS failure is
+    distinct so scrape failover can stop instead of sending a dead host to a
+    paid fetcher.
+    """
     try:
         parsed = urlparse(url)
     except Exception:  # noqa: BLE001
-        return False
+        return "ssrf"
     if parsed.scheme not in {"http", "https"}:
-        return False
+        return "ssrf"
     host = parsed.hostname
     if not host:
-        return False
+        return "ssrf"
     lowered = host.lower()
     if lowered in {"localhost", "metadata.google.internal"}:
-        return False
+        return "ssrf"
     try:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror:
-        return False
+        return "dns"
     for info in infos:
         ip_str = info[4][0]
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
-            return False
+            return "ssrf"
         if (
             ip.is_private
             or ip.is_loopback
@@ -76,5 +82,19 @@ def is_safe_public_url(url: str) -> bool:
             or ip.is_reserved
             or ip.is_multicast
         ):
-            return False
-    return True
+            return "ssrf"
+    return None
+
+
+def is_safe_public_url(url: str) -> bool:
+    """Block obvious SSRF targets and hosts that do not resolve."""
+    return public_url_block_reason(url) is None
+
+
+def raise_if_unfetchable_scrape_url(url: str) -> None:
+    """Raise before a scrape provider fetches ``url``."""
+    reason = public_url_block_reason(url)
+    if reason == "dns":
+        raise ValueError("URL DNS resolution failed")
+    if reason:
+        raise ValueError("URL blocked by SSRF protection")

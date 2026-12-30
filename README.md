@@ -54,7 +54,7 @@ If the filters leave **no available provider** for the capability (for example a
 
 For `search_and_scrape` (MCP `search_and_scrape`, or `POST /v1/search` with `"scrape": true`), the same filters apply to **both** the `web_search` and `scrape` phases, and each phase must leave at least one allowed provider (otherwise 400 `no_allowed_providers` before any provider runs).
 
-Cache keys for `/v1/search` include the canonical `providers` list and `max_cost`, so filtered and unfiltered requests can never share a cached response (a paid-provider answer is never returned for a `providers: ["searxng"]` request, and vice versa). `/v1/scrape` has no response cache.
+Cache keys for `/v1/search` include the canonical `providers` list and `max_cost`, so filtered and unfiltered requests can never share a cached response (a paid-provider answer is never returned for a `providers: ["searxng"]` request, and vice versa). `/v1/scrape` uses the same Redis/memory cache with its own TTL (`SCRAPE_CACHE_TTL_SECONDS`, default 86400). The scrape key includes the URL, canonical `formats`, `providers`, and `max_cost`. A cache hit returns the stored page with `usage.cache_hit=true` and `usage.cost_usd=0`.
 
 Search with only the free SearXNG provider:
 
@@ -262,6 +262,12 @@ curl -s -X POST http://127.0.0.1:18100/v1/linkedin/profile \
   -H "Content-Type: application/json" \
   -d '{"type":"person","id":"dobryakov"}'
 ```
+
+`company_search` runs the ordinary `web_search` chain first (SearXNG, Serper, …). Specialized hops such as `firecrawl_company` run only after that chain returns nothing. `scrapingdog_company` stays last.
+
+Scrape stops the fallback chain when Trafilatura reports a DNS miss (`dns_unresolved`) or an SSRF block (`blocked_url`). Firecrawl is not called for a host that does not resolve.
+
+`contact_enrich` uses Apollo, then Hunter, then Dropcontact. Firecrawl Alexandria contact lookup is off unless `FIRECRAWL_CONTACT_ENRICH_ENABLED=true`; when enabled it runs after those providers. A successful Anymail Finder decision-maker hit currently lists **17 Firecrawl credits per Anymail Finder credit**.
 
 `search_and_scrape` is a composite of available `web_search` + `scrape` providers (no dedicated provider class).
 

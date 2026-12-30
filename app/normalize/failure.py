@@ -36,6 +36,8 @@ def classify_attempt_error(outcome: str, error: str | None) -> str:
     low = err.lower()
     if "timeout" in low or "timed out" in low:
         return "timeout"
+    if "dns resolution failed" in low or "dns_unresolved" in low:
+        return "dns_unresolved"
     if "ssrf" in low or "url blocked" in low:
         return "blocked_url"
     if "insufficient credits" in low or "payment required" in low or "quota" in low:

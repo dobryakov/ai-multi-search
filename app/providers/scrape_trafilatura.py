@@ -7,7 +7,7 @@ from app.normalize.schema import ScrapeResult
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
 from app.providers.http_util import (
     get_http_client,
-    is_safe_public_url,
+    raise_if_unfetchable_scrape_url,
     report_proxy_failure,
 )
 
@@ -25,8 +25,7 @@ class TrafilaturaProvider(BaseProvider):
         return True
 
     async def run(self, request: ProviderRequest) -> ProviderResponse:
-        if not is_safe_public_url(request.url):
-            raise ValueError("URL blocked by SSRF protection")
+        raise_if_unfetchable_scrape_url(request.url)
 
         async with get_http_client(use_proxy=True) as client:
             try:

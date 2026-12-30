@@ -5,7 +5,7 @@ import httpx
 from app.config import Settings, get_settings
 from app.normalize.schema import ScrapeResult
 from app.providers.base import BaseProvider, ProviderRequest, ProviderResponse
-from app.providers.http_util import get_http_client, is_safe_public_url
+from app.providers.http_util import get_http_client, raise_if_unfetchable_scrape_url
 from app.providers.proxy_pool import get_proxy_pool
 
 
@@ -22,8 +22,7 @@ class Crawl4AIProvider(BaseProvider):
         return bool(self.settings.crawl4ai_url.strip())
 
     async def run(self, request: ProviderRequest) -> ProviderResponse:
-        if not is_safe_public_url(request.url):
-            raise ValueError("URL blocked by SSRF protection")
+        raise_if_unfetchable_scrape_url(request.url)
         base = self.settings.crawl4ai_url.rstrip("/")
         payload: dict = {"urls": [request.url], "priority": 10}
 

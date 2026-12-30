@@ -17,7 +17,7 @@ from app.providers.firecrawl_keys import (
     firecrawl_key_cooldown_name,
     firecrawl_key_id,
 )
-from app.providers.http_util import get_http_client
+from app.providers.http_util import get_http_client, raise_if_unfetchable_scrape_url
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +146,7 @@ class FirecrawlScrapeProvider(_FirecrawlBase):
     cost = 40
 
     async def run(self, request: ProviderRequest) -> ProviderResponse:
+        raise_if_unfetchable_scrape_url(request.url or "")
         payload = {
             "url": request.url,
             "formats": request.formats or ["markdown"],

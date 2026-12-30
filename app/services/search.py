@@ -421,7 +421,7 @@ class SearchService:
                     meta={
                         "intent_source": decision.source,
                         "confidence": decision.confidence,
-                        "cache_hit": False,
+                        "cache_hit": bool(scrape_resp.get("cache_hit")),
                     },
                 )
             elif capability == "search_and_scrape":
@@ -774,10 +774,11 @@ class SearchService:
     ) -> ContactEnrichResponse:
         """Find decision-maker contacts (+ verified email) for a company.
 
-        Dynamic provider chain (Firecrawl → Apollo → Hunter → Dropcontact,
-        optional Perplexity when ``ai_search=True``), each key-gated, with
-        provider cooldown on 401/402/429. First provider returning at least one
-        contact wins; empty/skip continues the chain.
+        Dynamic provider chain (Apollo → Hunter → Dropcontact, optional
+        Firecrawl Contact when enabled, optional Perplexity when
+        ``ai_search=True``), each key-gated, with provider cooldown on
+        401/402/429. First provider returning at least one contact wins;
+        empty/skip continues the chain.
         """
         started = time.perf_counter()
         name = (req.name or "").strip() or None
@@ -1043,6 +1044,7 @@ class SearchService:
                 max_cost=req.max_cost,
             )
             latency_ms = (time.perf_counter() - started) * 1000
+            cache_hit = bool(scrape_resp.get("cache_hit"))
             response = SearchResponse(
                 capability="scrape",
                 provider_used=scrape_resp["provider_used"],
@@ -1052,14 +1054,18 @@ class SearchService:
                     provider_used=scrape_resp["provider_used"],
                     attempts=scrape_resp["attempts"],
                     openrouter_raw=None,
-                    cache_hit=False,
+                    cache_hit=cache_hit,
                     latency_ms=latency_ms,
                 ),
-                meta={"cache_hit": False, "url": url},
+                meta={"cache_hit": cache_hit, "url": url},
             )
+            if cache_hit:
+                response.usage.cost_usd = 0.0
             failure = self._apply_outcome(response, attempts=scrape_resp["attempts"])
             status = "ok" if response.ok else "empty"
-            await self.usage.record_request(capability="scrape", status=status, cache_hit=False)
+            await self.usage.record_request(
+                capability="scrape", status=status, cache_hit=cache_hit
+            )
             self._log_request(
                 capability="scrape",
                 query=url,
@@ -1086,6 +1092,20 @@ class SearchService:
             )
             raise
 
+    @staticmethod
+    def _scrape_cache_params(
+        formats: list[str] | None,
+        providers: list[str] | None,
+        max_cost: int | None,
+    ) -> dict[str, Any]:
+        cleaned = [f for f in (formats or ["markdown"]) if f]
+        return {
+            "formats": sorted(set(cleaned)) or ["markdown"],
+            "providers": _canonical_providers(providers),
+            "max_cost": max_cost,
+            "scrape_schema": 1,
+        }
+
     async def _scrape_url(
         self,
         url: str,
@@ -1094,6 +1114,34 @@ class SearchService:
         providers: list[str] | None = None,
         max_cost: int | None = None,
     ) -> dict[str, Any]:
+        # Reject impossible filters before a cached page can hide them.
+        if providers is not None or max_cost is not None:
+            self.manager.validate_selection(
+                "scrape",
+                providers=providers,
+                max_cost=max_cost,
+            )
+        cache_key = self.cache.make_key(
+            "scrape",
+            url,
+            self._scrape_cache_params(formats, providers, max_cost),
+        )
+        cached = await self.cache.get_json(cache_key)
+        if cached:
+            results = [
+                ScrapeResult.model_validate(item)
+                for item in (cached.get("results") or [])
+                if isinstance(item, dict)
+            ]
+            return {
+                "provider_used": cached.get("provider_used"),
+                "fallback_chain": list(cached.get("fallback_chain") or []),
+                "results": results,
+                "attempts": list(cached.get("attempts") or []),
+                "errors": cached.get("errors"),
+                "cache_hit": True,
+            }
+
         raw, used, chain, attempts = await self.manager.execute(
             "scrape",
             ProviderRequest(
@@ -1103,12 +1151,25 @@ class SearchService:
                 max_cost=max_cost,
             ),
         )
+        errors = (raw.raw or {}).get("errors") if isinstance(raw.raw, dict) else None
+        await self.cache.set_json(
+            cache_key,
+            {
+                "provider_used": used,
+                "fallback_chain": chain,
+                "results": [item.model_dump(mode="json") for item in raw.scrape_results],
+                "attempts": attempts,
+                "errors": errors,
+            },
+            ttl=self.settings.scrape_cache_ttl_seconds,
+        )
         return {
             "provider_used": used,
             "fallback_chain": chain,
             "results": raw.scrape_results,
             "attempts": attempts,
-            "errors": (raw.raw or {}).get("errors") if isinstance(raw.raw, dict) else None,
+            "errors": errors,
+            "cache_hit": False,
         }
 
     async def _enrich_company_facets(
